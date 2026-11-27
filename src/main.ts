@@ -127,7 +127,7 @@ export default definePlugin({
         progressLabel.textContent = 'Calculating foreground…'
         progressBar.append(progressIndicator)
         progress.append(progressBar, progressLabel)
-        toolbar.append(originalAllButton, countButton, ...stainButtons, progress)
+        toolbar.append(countButton, originalAllButton, ...stainButtons, progress)
         el.append(toolbar)
 
         const render = () => {

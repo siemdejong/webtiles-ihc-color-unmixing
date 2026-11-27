@@ -512,6 +512,14 @@ describe('IHC color unmixing', () => {
       'Select stain view',
     ])
     expect(ctx.mock.slots.map((slot) => slot.definition.id)).toEqual(['stain-controls'])
+    expect([...toolbar.querySelectorAll<HTMLButtonElement>('[data-wt-control]')]
+      .map((button) => button.dataset.wtControl)).toEqual([
+      'stain-count',
+      'original-all',
+      'stain-a',
+      'stain-b',
+      'stain-c',
+    ])
     expect(toolbarButton(toolbar, 'stain-count').textContent).toBe('2 stains')
     expect(toolbarButton(toolbar, 'stain-c').hidden).toBe(true)
 
