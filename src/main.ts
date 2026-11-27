@@ -252,8 +252,8 @@ async function getOrEstimateVectors(
       if (stored[stainCount]) return stored[stainCount]!
 
       ctx.ui.notify(session.info.mpp
-        ? 'Sampling slide pixels near 5 µm/px to estimate stain vectors…'
-        : 'Sampling low-resolution slide pixels to estimate stain vectors (slide MPP unavailable)…')
+        ? 'Searching for tissue from coarse resolution through 5 µm/px…'
+        : 'Searching for tissue at the coarsest level (slide MPP unavailable)…')
       const vectors = await estimateForSession(ctx, session, stainCount, (progress) => {
         createdTask.progress = progress
         for (const listener of createdTask.listeners) listener(progress)

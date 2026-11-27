@@ -1,17 +1,26 @@
 import { connectPixelPort, type PixelClient } from '@webtiles-viewer/plugin-api'
 import {
   estimateStainVectors,
+  foregroundLevelCandidates,
   foregroundMask,
   largestForegroundComponent,
   selectForegroundPatches,
-  selectLevelForTargetMpp,
   type StainCount,
+  type ForegroundPatch,
 } from './unmixing'
 
 interface EstimateRequest {
   port: MessagePort
   stainCount: StainCount
   readConcurrency: number
+}
+
+interface ForegroundSelection {
+  levelIndex: number
+  patchWidth: number
+  patchHeight: number
+  foreground: Uint8Array
+  patches: ForegroundPatch[]
 }
 
 interface WorkerScope {
@@ -37,49 +46,44 @@ self.onmessage = async ({ data }) => {
 
   try {
     pixels = await connectPixelPort(data.port)
-    const levelIndex = selectLevelForTargetMpp(pixels.info.levels, pixels.info.mpp)
-    const level = pixels.info.levels[levelIndex]
-    if (!level) throw new Error('This slide has no readable pyramid levels.')
+    const levelCandidates = foregroundLevelCandidates(pixels.info.levels, pixels.info.mpp)
+    const detectionEnd = 0.85
+    const firstAttemptEnd = levelCandidates.length === 1 ? detectionEnd : 0.65
+    let selection: ForegroundSelection | undefined
 
-    const side = Math.max(
-      1,
-      Math.floor(Math.sqrt(Math.min(pixels.limits.maxRegionPixels, PATCH_SIZE * PATCH_SIZE))),
-    )
-    const width = Math.min(level.width, side)
-    const height = Math.min(level.height, side)
     reportProgress(0)
-    const image = await readWholeLevel(
-      pixels,
-      levelIndex,
-      level.width,
-      level.height,
-      data.readConcurrency,
-      (progress) => reportProgress(progress * 0.15),
-    )
-    const mask = foregroundMask(
-      image,
-      level.width,
-      level.height,
-      (progress) => reportProgress(0.15 + progress * 0.63),
-    )
-    const slideForeground = largestForegroundComponent(
-      mask,
-      level.width,
-      level.height,
-      (progress) => reportProgress(0.78 + progress * 0.07),
-    )
-    const foregroundPatches = selectForegroundPatches(
-      slideForeground,
-      level.width,
-      level.height,
-      width,
-      height,
-      PATCH_GRID,
-      (progress) => reportProgress(0.85 + progress * 0.05),
-    )
-    if (foregroundPatches.length === 0) {
-      throw new Error('No tissue foreground was found on the slide.')
+    for (const [attemptIndex, levelIndex] of levelCandidates.entries()) {
+      const progressStart = attemptIndex === 0
+        ? 0
+        : firstAttemptEnd + ((detectionEnd - firstAttemptEnd) * (attemptIndex - 1))
+          / (levelCandidates.length - 1)
+      const progressEnd = attemptIndex === 0
+        ? firstAttemptEnd
+        : firstAttemptEnd + ((detectionEnd - firstAttemptEnd) * attemptIndex)
+          / (levelCandidates.length - 1)
+      const candidate = await findForegroundAtLevel(
+        pixels,
+        levelIndex,
+        data.readConcurrency,
+        progressStart,
+        progressEnd - progressStart,
+        reportProgress,
+      )
+      if (candidate.patches.length > 0) {
+        selection = candidate
+        break
+      }
     }
+    if (!selection) {
+      throw new Error(pixels.info.mpp
+        ? 'No tissue foreground was found from the coarsest level through 5 µm/px.'
+        : 'No tissue foreground was found at the coarsest level.')
+    }
+    reportProgress(detectionEnd)
+
+    const levelIndex = selection.levelIndex
+    const level = pixels.info.levels[levelIndex]!
+    const { patchWidth, patchHeight, foreground: slideForeground, patches: foregroundPatches } = selection
 
     const sample = new Uint8Array(MAX_SAMPLE_PIXELS * 4)
     const foreground = new Uint8Array(MAX_SAMPLE_PIXELS)
@@ -87,26 +91,26 @@ self.onmessage = async ({ data }) => {
 
     for (const [patchIndex, patch] of foregroundPatches.entries()) {
       const x = Math.max(0, Math.min(
-        pixels.info.width - Math.ceil(width * level.downsample),
+        pixels.info.width - Math.ceil(patchWidth * level.downsample),
         Math.round(patch.x * level.downsample),
       ))
       const y = Math.max(0, Math.min(
-        pixels.info.height - Math.ceil(height * level.downsample),
+        pixels.info.height - Math.ceil(patchHeight * level.downsample),
         Math.round(patch.y * level.downsample),
       ))
       const image = await pixels.readRegion({
         x,
         y,
         level: levelIndex,
-        width,
-        height,
+        width: patchWidth,
+        height: patchHeight,
       })
       sample.set(image.data, offset)
-      for (let patchY = 0; patchY < height; patchY++) {
+      for (let patchY = 0; patchY < patchHeight; patchY++) {
         const slideStart = (patch.y + patchY) * level.width + patch.x
         foreground.set(
-          slideForeground.subarray(slideStart, slideStart + width),
-          offset / 4 + patchY * width,
+          slideForeground.subarray(slideStart, slideStart + patchWidth),
+          offset / 4 + patchY * patchWidth,
         )
       }
       offset += image.data.length
@@ -128,6 +132,54 @@ self.onmessage = async ({ data }) => {
   } finally {
     pixels?.close()
   }
+}
+
+async function findForegroundAtLevel(
+  pixels: PixelClient,
+  levelIndex: number,
+  readConcurrency: number,
+  progressStart: number,
+  progressSpan: number,
+  reportProgress: (progress: number) => void,
+): Promise<ForegroundSelection> {
+  const level = pixels.info.levels[levelIndex]
+  if (!level) throw new Error('This slide has no readable pyramid levels.')
+  const side = Math.max(
+    1,
+    Math.floor(Math.sqrt(Math.min(pixels.limits.maxRegionPixels, PATCH_SIZE * PATCH_SIZE))),
+  )
+  const patchWidth = Math.min(level.width, side)
+  const patchHeight = Math.min(level.height, side)
+  const image = await readWholeLevel(
+    pixels,
+    levelIndex,
+    level.width,
+    level.height,
+    readConcurrency,
+    (progress) => reportProgress(progressStart + progressSpan * progress * 0.15),
+  )
+  const mask = foregroundMask(
+    image,
+    level.width,
+    level.height,
+    (progress) => reportProgress(progressStart + progressSpan * (0.15 + progress * 0.66)),
+  )
+  const foreground = largestForegroundComponent(
+    mask,
+    level.width,
+    level.height,
+    (progress) => reportProgress(progressStart + progressSpan * (0.81 + progress * 0.12)),
+  )
+  const patches = selectForegroundPatches(
+    foreground,
+    level.width,
+    level.height,
+    patchWidth,
+    patchHeight,
+    PATCH_GRID,
+    (progress) => reportProgress(progressStart + progressSpan * (0.93 + progress * 0.07)),
+  )
+  return { levelIndex, patchWidth, patchHeight, foreground, patches }
 }
 
 async function readWholeLevel(

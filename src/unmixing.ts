@@ -47,6 +47,20 @@ export function selectLevelForTargetMpp(
   return closestIndex
 }
 
+/** Order foreground detection from coarsest to the 5 µm/px limit. */
+export function foregroundLevelCandidates(
+  levels: readonly { readonly downsample: number }[],
+  mpp: { readonly x: number; readonly y: number } | null,
+  targetMpp = 5,
+): number[] {
+  const finestIndex = selectLevelForTargetMpp(levels, mpp, targetMpp)
+  const candidates: number[] = []
+  for (let index = levels.length - 1; index >= finestIndex; index--) {
+    candidates.push(index)
+  }
+  return candidates
+}
+
 /**
  * Find tissue foreground using Canny edges and the morphology used by the
  * reference WSI background filter.

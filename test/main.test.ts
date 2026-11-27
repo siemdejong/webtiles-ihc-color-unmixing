@@ -5,6 +5,7 @@ import manifest from '../manifest.json'
 import plugin from '../src/main'
 import {
   estimateStainVectors,
+  foregroundLevelCandidates,
   foregroundMask,
   largestForegroundComponent,
   selectForegroundPatches,
@@ -306,6 +307,13 @@ describe('IHC color unmixing', () => {
     const levels = [1, 2, 4, 8].map((downsample) => ({ downsample }))
 
     expect(selectLevelForTargetMpp(levels, null)).toBe(3)
+  })
+
+  it('tries foreground detection from coarsest through the 5 µm/px limit', () => {
+    const levels = [1, 2, 4, 8, 16, 32].map((downsample) => ({ downsample }))
+
+    expect(foregroundLevelCandidates(levels, { x: 0.25, y: 0.25 })).toEqual([5, 4])
+    expect(foregroundLevelCandidates(levels, null)).toEqual([5])
   })
 
   it('reconstructs one stain while preserving transparent pixels', () => {
