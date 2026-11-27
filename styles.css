@@ -58,3 +58,37 @@
 .wt-ihc-color-unmixing-stain[hidden] {
   display: none;
 }
+
+.wt-ihc-color-unmixing-progress {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.4rem;
+  margin-inline-start: 0.35rem;
+  color: var(--wt-color-text-muted);
+  font-size: 0.8rem;
+  white-space: nowrap;
+}
+
+.wt-ihc-color-unmixing-progress[hidden] {
+  display: none;
+}
+
+.wt-ihc-color-unmixing-progress-bar {
+  position: relative;
+  display: inline-block;
+  width: 3.5rem;
+  height: 0.35rem;
+  flex: none;
+  overflow: hidden;
+  border-radius: 999px;
+  background: color-mix(in srgb, currentColor 20%, transparent);
+}
+
+.wt-ihc-color-unmixing-progress-indicator {
+  position: absolute;
+  inset: 0 auto 0 0;
+  height: 100%;
+  border-radius: inherit;
+  background: currentColor;
+  transition: width 120ms linear;
+}

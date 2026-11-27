@@ -9,12 +9,42 @@ export type StainSelection = 1 | 2 | 3 | 4 | 5 | 6 | 7
 const CANNY_LOW_THRESHOLD = 10
 const CANNY_HIGH_THRESHOLD = 50
 const MORPHOLOGY_SIZE = 9
-const MIN_BACKGROUND_HOLE_AREA = 10_000
-const MIN_FOREGROUND_AREA = 1_600
+const MAX_FOREGROUND_AREA = 1_600
 
 export interface ForegroundPatch {
   x: number
   y: number
+}
+
+/** Select the native pyramid level whose physical pixel size is closest to the target. */
+export function selectLevelForTargetMpp(
+  levels: readonly { readonly downsample: number }[],
+  mpp: { readonly x: number; readonly y: number } | null,
+  targetMpp = 5,
+): number {
+  if (levels.length === 0) throw new RangeError('The slide has no readable pyramid levels.')
+  if (mpp === null) return levels.length - 1
+  if (![mpp.x, mpp.y, targetMpp].every(Number.isFinite)
+    || mpp.x <= 0 || mpp.y <= 0 || targetMpp <= 0) {
+    throw new RangeError('Slide microns-per-pixel values must be positive.')
+  }
+
+  let closestIndex = 0
+  let closestDistance = Infinity
+  for (let index = 0; index < levels.length; index++) {
+    const downsample = levels[index]!.downsample
+    if (!Number.isFinite(downsample) || downsample <= 0) {
+      throw new RangeError('Pyramid downsample values must be positive.')
+    }
+    const xDistance = Math.log((mpp.x * downsample) / targetMpp)
+    const yDistance = Math.log((mpp.y * downsample) / targetMpp)
+    const distance = Math.hypot(xDistance, yDistance)
+    if (distance < closestDistance) {
+      closestIndex = index
+      closestDistance = distance
+    }
+  }
+  return closestIndex
 }
 
 /**
@@ -25,6 +55,7 @@ export function foregroundMask(
   rgba: ArrayLike<number>,
   width: number,
   height: number,
+  onProgress?: (progress: number) => void,
 ): Uint8Array {
   const pixelCount = width * height
   if (!Number.isInteger(width) || !Number.isInteger(height) || width < 1 || height < 1
@@ -32,25 +63,87 @@ export function foregroundMask(
     throw new RangeError('Foreground dimensions must match the RGBA image.')
   }
 
+  let lastProgress = 0
+  const reportProgress = (progress: number): void => {
+    lastProgress = Math.max(lastProgress, Math.min(1, progress))
+    onProgress?.(lastProgress)
+  }
   const grayscale = new Uint8Array(pixelCount)
-  for (let pixel = 0; pixel < pixelCount; pixel++) {
-    const offset = pixel * 4
-    grayscale[pixel] = Math.round(
-      rgba[offset]! * 0.299 + rgba[offset + 1]! * 0.587 + rgba[offset + 2]! * 0.114,
-    )
+  const grayscaleProgressInterval = Math.max(1, Math.floor(height / 100))
+  for (let y = 0; y < height; y++) {
+    for (let x = 0; x < width; x++) {
+      const pixel = y * width + x
+      const offset = pixel * 4
+      grayscale[pixel] = Math.round(
+        rgba[offset]! * 0.299 + rgba[offset + 1]! * 0.587 + rgba[offset + 2]! * 0.114,
+      )
+    }
+    if (y % grayscaleProgressInterval === 0) reportProgress(0.05 * (y + 1) / height)
   }
+  reportProgress(0.05)
 
-  const edgeMask = cannyEdges(grayscale, width, height)
-  let mask = binaryMorphology(edgeMask, width, height, 'dilate')
-  mask = binaryMorphology(mask, width, height, 'erode')
-  fillSmallHoles(mask, width, height, MIN_BACKGROUND_HOLE_AREA)
-  mask = binaryMorphology(mask, width, height, 'erode')
-  mask = binaryMorphology(mask, width, height, 'dilate')
-  removeSmallObjects(mask, width, height, MIN_FOREGROUND_AREA)
+  const edgeMask = cannyEdges(
+    grayscale,
+    width,
+    height,
+    borderBackgroundValue(grayscale, rgba, width, height),
+    (progress) => reportProgress(0.05 + progress * 0.4),
+  )
+  let mask = binaryMorphology(
+    edgeMask,
+    width,
+    height,
+    'dilate',
+    (progress) => reportProgress(0.45 + progress * 0.05),
+  )
+  mask = binaryMorphology(
+    mask,
+    width,
+    height,
+    'erode',
+    (progress) => reportProgress(0.5 + progress * 0.05),
+  )
+  fillEnclosedHoles(
+    mask,
+    width,
+    height,
+    (progress) => reportProgress(0.55 + progress * 0.12),
+  )
+  mask = binaryMorphology(
+    mask,
+    width,
+    height,
+    'erode',
+    (progress) => reportProgress(0.67 + progress * 0.05),
+  )
+  mask = binaryMorphology(
+    mask,
+    width,
+    height,
+    'dilate',
+    (progress) => reportProgress(0.72 + progress * 0.05),
+  )
+  const minForegroundArea = Math.min(MAX_FOREGROUND_AREA, Math.max(16, Math.floor(pixelCount * 0.005)))
+  removeSmallObjects(
+    mask,
+    width,
+    height,
+    minForegroundArea,
+    (progress) => reportProgress(0.77 + progress * 0.18),
+  )
 
-  for (let pixel = 0; pixel < pixelCount; pixel++) {
-    if (rgba[pixel * 4 + 3]! < 128) mask[pixel] = 0
+  const alphaProgressInterval = Math.max(1, Math.floor(height / 100))
+  for (let y = 0; y < height; y++) {
+    const rowStart = y * width
+    for (let x = 0; x < width; x++) {
+      const pixel = rowStart + x
+      if (rgba[pixel * 4 + 3]! < 128) mask[pixel] = 0
+    }
+    if (y % alphaProgressInterval === 0) {
+      reportProgress(0.95 + 0.05 * (y + 1) / height)
+    }
   }
+  reportProgress(1)
   return mask
 }
 
@@ -59,6 +152,7 @@ export function largestForegroundComponent(
   mask: ArrayLike<number>,
   width: number,
   height: number,
+  onProgress?: (progress: number) => void,
 ): Uint8Array {
   if (mask.length !== width * height || width < 1 || height < 1) {
     throw new RangeError('Foreground mask dimensions must be valid.')
@@ -68,8 +162,16 @@ export function largestForegroundComponent(
   const queue = new Int32Array(mask.length)
   let largestStart = -1
   let largestSize = 0
+  let processedForeground = 0
+  const progressInterval = Math.max(1, Math.floor(mask.length / 100))
+  let nextScanReport = 0
+  let nextForegroundReport = progressInterval
 
   for (let start = 0; start < mask.length; start++) {
+    if (start >= nextScanReport) {
+      onProgress?.(0.7 * (start + processedForeground) / (2 * mask.length))
+      nextScanReport += progressInterval
+    }
     if (mask[start] === 0 || visited[start] === 1) continue
 
     let head = 0
@@ -78,6 +180,7 @@ export function largestForegroundComponent(
     visited[start] = 1
     while (head < tail) {
       const pixel = queue[head++]!
+      processedForeground++
       const y = Math.floor(pixel / width)
       const neighbors = [pixel - width, pixel + width, pixel - 1, pixel + 1]
       for (const neighbor of neighbors) {
@@ -87,22 +190,35 @@ export function largestForegroundComponent(
         visited[neighbor] = 1
         queue[tail++] = neighbor
       }
+      if (processedForeground >= nextForegroundReport) {
+        onProgress?.(0.7 * (start + processedForeground) / (2 * mask.length))
+        nextForegroundReport += progressInterval
+      }
     }
     if (tail > largestSize) {
       largestStart = start
       largestSize = tail
     }
   }
+  onProgress?.(0.7)
 
   const largest = new Uint8Array(mask.length)
-  if (largestStart < 0) return largest
+  if (largestStart < 0) {
+    onProgress?.(1)
+    return largest
+  }
 
   let head = 0
   let tail = 0
+  let nextLargestReport = progressInterval
   queue[tail++] = largestStart
   largest[largestStart] = 1
   while (head < tail) {
     const pixel = queue[head++]!
+    if (head >= nextLargestReport) {
+      onProgress?.(0.7 + 0.3 * head / largestSize)
+      nextLargestReport += progressInterval
+    }
     const y = Math.floor(pixel / width)
     const neighbors = [pixel - width, pixel + width, pixel - 1, pixel + 1]
     for (const neighbor of neighbors) {
@@ -113,6 +229,7 @@ export function largestForegroundComponent(
       queue[tail++] = neighbor
     }
   }
+  onProgress?.(1)
   return largest
 }
 
@@ -124,6 +241,7 @@ export function selectForegroundPatches(
   patchWidth: number,
   patchHeight: number,
   gridSize: number,
+  onProgress?: (progress: number) => void,
 ): ForegroundPatch[] {
   if (mask.length !== width * height || patchWidth < 1 || patchWidth > width
     || patchHeight < 1 || patchHeight > height || gridSize < 1) {
@@ -132,6 +250,7 @@ export function selectForegroundPatches(
 
   const patches: ForegroundPatch[] = []
   const seen = new Set<string>()
+  let completedCells = 0
   for (let gridY = 0; gridY < gridSize; gridY++) {
     const top = Math.floor((height * gridY) / gridSize)
     const bottom = Math.floor((height * (gridY + 1)) / gridSize)
@@ -166,44 +285,101 @@ export function selectForegroundPatches(
         seen.add(key)
         patches.push({ x, y })
       }
+      completedCells++
+      onProgress?.(completedCells / (gridSize * gridSize))
     }
   }
+  onProgress?.(1)
   return patches
 }
 
-function cannyEdges(grayscale: Uint8Array, width: number, height: number): Uint8Array {
-  const pixelCount = width * height
+function borderBackgroundValue(
+  grayscale: Uint8Array,
+  rgba: ArrayLike<number>,
+  width: number,
+  height: number,
+): number {
+  const histogram = new Uint32Array(256)
+  let count = 0
+  const addBorderPixel = (pixel: number): void => {
+    if (rgba[pixel * 4 + 3]! < 128) return
+    histogram[grayscale[pixel]!] = histogram[grayscale[pixel]!]! + 1
+    count++
+  }
+
+  for (let x = 0; x < width; x++) {
+    addBorderPixel(x)
+    if (height > 1) addBorderPixel((height - 1) * width + x)
+  }
+  for (let y = 1; y < height - 1; y++) {
+    addBorderPixel(y * width)
+    if (width > 1) addBorderPixel(y * width + width - 1)
+  }
+
+  if (count === 0) return 255
+  const midpoint = Math.ceil(count / 2)
+  let cumulative = 0
+  for (let value = 0; value < histogram.length; value++) {
+    cumulative += histogram[value]!
+    if (cumulative >= midpoint) return value
+  }
+  return 255
+}
+
+function cannyEdges(
+  grayscale: Uint8Array,
+  width: number,
+  height: number,
+  borderValue: number,
+  onProgress?: (progress: number) => void,
+): Uint8Array {
+  const paddedWidth = width + 2
+  const paddedHeight = height + 2
+  const padded = new Uint8Array(paddedWidth * paddedHeight)
+  padded.fill(borderValue)
+  for (let y = 0; y < height; y++) {
+    padded.set(
+      grayscale.subarray(y * width, (y + 1) * width),
+      (y + 1) * paddedWidth + 1,
+    )
+  }
+  const pixelCount = paddedWidth * paddedHeight
   const gradientsX = new Float32Array(pixelCount)
   const gradientsY = new Float32Array(pixelCount)
   const magnitudes = new Float32Array(pixelCount)
 
-  for (let y = 1; y < height - 1; y++) {
-    for (let x = 1; x < width - 1; x++) {
-      const topLeft = grayscale[(y - 1) * width + x - 1]!
-      const top = grayscale[(y - 1) * width + x]!
-      const topRight = grayscale[(y - 1) * width + x + 1]!
-      const left = grayscale[y * width + x - 1]!
-      const right = grayscale[y * width + x + 1]!
-      const bottomLeft = grayscale[(y + 1) * width + x - 1]!
-      const bottom = grayscale[(y + 1) * width + x]!
-      const bottomRight = grayscale[(y + 1) * width + x + 1]!
-      const pixel = y * width + x
+  const rowCount = paddedHeight - 2
+  const rowProgressInterval = Math.max(1, Math.floor(rowCount / 100))
+  for (let y = 1; y < paddedHeight - 1; y++) {
+    for (let x = 1; x < paddedWidth - 1; x++) {
+      const topLeft = padded[(y - 1) * paddedWidth + x - 1]!
+      const top = padded[(y - 1) * paddedWidth + x]!
+      const topRight = padded[(y - 1) * paddedWidth + x + 1]!
+      const left = padded[y * paddedWidth + x - 1]!
+      const right = padded[y * paddedWidth + x + 1]!
+      const bottomLeft = padded[(y + 1) * paddedWidth + x - 1]!
+      const bottom = padded[(y + 1) * paddedWidth + x]!
+      const bottomRight = padded[(y + 1) * paddedWidth + x + 1]!
+      const pixel = y * paddedWidth + x
       const gx = -topLeft + topRight - 2 * left + 2 * right - bottomLeft + bottomRight
       const gy = -topLeft - 2 * top - topRight + bottomLeft + 2 * bottom + bottomRight
       gradientsX[pixel] = gx
       gradientsY[pixel] = gy
       magnitudes[pixel] = Math.abs(gx) + Math.abs(gy)
     }
+    if (y % rowProgressInterval === 0) onProgress?.(0.3 * y / rowCount)
   }
+  onProgress?.(0.3)
 
   const weakEdges = new Uint8Array(pixelCount)
   const strongEdges = new Uint8Array(pixelCount)
   const stack = new Int32Array(pixelCount)
   let stackSize = 0
+  let candidateCount = 0
 
-  for (let y = 1; y < height - 1; y++) {
-    for (let x = 1; x < width - 1; x++) {
-      const pixel = y * width + x
+  for (let y = 1; y < paddedHeight - 1; y++) {
+    for (let x = 1; x < paddedWidth - 1; x++) {
+      const pixel = y * paddedWidth + x
       const magnitude = magnitudes[pixel]!
       if (magnitude < CANNY_LOW_THRESHOLD) continue
 
@@ -214,20 +390,21 @@ function cannyEdges(grayscale: Uint8Array, width: number, height: number): Uint8
         before = pixel - 1
         after = pixel + 1
       } else if ((angle >= 22.5 && angle < 67.5) || (angle >= -157.5 && angle < -112.5)) {
-        before = pixel - width + 1
-        after = pixel + width - 1
+        before = pixel - paddedWidth + 1
+        after = pixel + paddedWidth - 1
       } else if ((angle >= 112.5 && angle < 157.5) || (angle >= -67.5 && angle < -22.5)) {
-        before = pixel - width - 1
-        after = pixel + width + 1
+        before = pixel - paddedWidth - 1
+        after = pixel + paddedWidth + 1
       } else if ((angle >= 67.5 && angle < 112.5) || (angle >= -112.5 && angle < -67.5)) {
-        before = pixel - width
-        after = pixel + width
+        before = pixel - paddedWidth
+        after = pixel + paddedWidth
       } else {
         before = pixel - 1
         after = pixel + 1
       }
       if (magnitude < magnitudes[before]! || magnitude < magnitudes[after]!) continue
 
+      candidateCount++
       if (magnitude >= CANNY_HIGH_THRESHOLD) {
         strongEdges[pixel] = 1
         stack[stackSize++] = pixel
@@ -235,16 +412,23 @@ function cannyEdges(grayscale: Uint8Array, width: number, height: number): Uint8
         weakEdges[pixel] = 1
       }
     }
+    if (y % rowProgressInterval === 0) {
+      onProgress?.(0.3 + 0.3 * y / rowCount)
+    }
   }
+  onProgress?.(0.6)
 
+  let processedEdges = 0
+  const edgeProgressInterval = Math.max(1, Math.floor(candidateCount / 100))
   while (stackSize > 0) {
     const pixel = stack[--stackSize]!
-    const y = Math.floor(pixel / width)
-    const x = pixel - y * width
+    processedEdges++
+    const y = Math.floor(pixel / paddedWidth)
+    const x = pixel - y * paddedWidth
     for (let dy = -1; dy <= 1; dy++) {
       for (let dx = -1; dx <= 1; dx++) {
         if (dx === 0 && dy === 0) continue
-        const neighbor = (y + dy) * width + x + dx
+        const neighbor = (y + dy) * paddedWidth + x + dx
         if (weakEdges[neighbor] === 1 && strongEdges[neighbor] === 0) {
           weakEdges[neighbor] = 0
           strongEdges[neighbor] = 1
@@ -252,8 +436,23 @@ function cannyEdges(grayscale: Uint8Array, width: number, height: number): Uint8
         }
       }
     }
+    if (processedEdges % edgeProgressInterval === 0) {
+      onProgress?.(0.6 + 0.3 * Math.min(processedEdges / Math.max(1, candidateCount), 1))
+    }
   }
-  return strongEdges
+  onProgress?.(0.9)
+  const edges = new Uint8Array(width * height)
+  for (let y = 0; y < height; y++) {
+    edges.set(
+      strongEdges.subarray((y + 1) * paddedWidth + 1, (y + 1) * paddedWidth + width + 1),
+      y * width,
+    )
+    if (y % Math.max(1, Math.floor(height / 100)) === 0) {
+      onProgress?.(0.9 + 0.1 * (y + 1) / height)
+    }
+  }
+  onProgress?.(1)
+  return edges
 }
 
 function binaryMorphology(
@@ -261,40 +460,93 @@ function binaryMorphology(
   width: number,
   height: number,
   operation: 'dilate' | 'erode',
+  onProgress?: (progress: number) => void,
 ): Uint8Array {
+  const horizontal = new Uint8Array(source.length)
   const result = new Uint8Array(source.length)
   const radius = Math.floor(MORPHOLOGY_SIZE / 2)
 
-  for (let y = 0; y < height; y++) {
-    for (let x = 0; x < width; x++) {
-      let value = operation === 'erode' ? 1 : 0
-      for (let dy = -radius; dy <= radius && (operation === 'erode' ? value === 1 : value === 0); dy++) {
-        const neighborY = y + dy
-        if (neighborY < 0 || neighborY >= height) continue
-        for (let dx = -radius; dx <= radius; dx++) {
-          const neighborX = x + dx
-          if (neighborX < 0 || neighborX >= width) continue
-          const neighbor = source[neighborY * width + neighborX]!
-          if (operation === 'dilate' && neighbor === 1) {
-            value = 1
-            break
-          }
-          if (operation === 'erode' && neighbor === 0) {
-            value = 0
-            break
-          }
-        }
-      }
-      result[y * width + x] = value
-    }
-  }
+  morphologyLinePass(
+    source,
+    horizontal,
+    width,
+    height,
+    radius,
+    operation,
+    true,
+    (progress) => onProgress?.(progress * 0.5),
+  )
+  morphologyLinePass(
+    horizontal,
+    result,
+    width,
+    height,
+    radius,
+    operation,
+    false,
+    (progress) => onProgress?.(0.5 + progress * 0.5),
+  )
   return result
 }
 
-function fillSmallHoles(mask: Uint8Array, width: number, height: number, maxArea: number): void {
+function morphologyLinePass(
+  source: Uint8Array,
+  result: Uint8Array,
+  width: number,
+  height: number,
+  radius: number,
+  operation: 'dilate' | 'erode',
+  horizontal: boolean,
+  onProgress?: (progress: number) => void,
+): void {
+  const lineLength = horizontal ? width : height
+  const lineCount = horizontal ? height : width
+  const stride = horizontal ? 1 : width
+  const progressInterval = Math.max(1, Math.floor(lineCount / 100))
+
+  for (let line = 0; line < lineCount; line++) {
+    const lineStart = horizontal ? line * width : line
+    let foregroundCount = 0
+    const initialEnd = Math.min(radius, lineLength - 1)
+    for (let position = 0; position <= initialEnd; position++) {
+      foregroundCount += source[lineStart + position * stride]!
+    }
+
+    for (let position = 0; position < lineLength; position++) {
+      const start = Math.max(0, position - radius)
+      const end = Math.min(lineLength - 1, position + radius)
+      const windowSize = end - start + 1
+      const index = lineStart + position * stride
+      if (operation === 'dilate') result[index] = foregroundCount > 0 ? 1 : 0
+      else result[index] = foregroundCount === windowSize ? 1 : 0
+
+      const leaving = position - radius
+      if (leaving >= 0) foregroundCount -= source[lineStart + leaving * stride]!
+      const entering = position + radius + 1
+      if (entering < lineLength) foregroundCount += source[lineStart + entering * stride]!
+    }
+    if (line % progressInterval === 0) onProgress?.((line + 1) / lineCount)
+  }
+  onProgress?.(1)
+}
+
+function fillEnclosedHoles(
+  mask: Uint8Array,
+  width: number,
+  height: number,
+  onProgress?: (progress: number) => void,
+): void {
   const visited = new Uint8Array(mask.length)
   const queue = new Int32Array(mask.length)
+  let processedPixels = 0
+  const progressInterval = Math.max(1, Math.floor(mask.length / 100))
+  let nextScanReport = 0
+  let nextPixelReport = progressInterval
   for (let start = 0; start < mask.length; start++) {
+    if (start >= nextScanReport) {
+      onProgress?.((start + processedPixels) / (2 * mask.length))
+      nextScanReport += progressInterval
+    }
     if (mask[start] === 1 || visited[start] === 1) continue
 
     let head = 0
@@ -304,6 +556,7 @@ function fillSmallHoles(mask: Uint8Array, width: number, height: number, maxArea
     visited[start] = 1
     while (head < tail) {
       const pixel = queue[head++]!
+      processedPixels++
       const y = Math.floor(pixel / width)
       const x = pixel - y * width
       if (x === 0 || y === 0 || x === width - 1 || y === height - 1) touchesBorder = true
@@ -315,17 +568,36 @@ function fillSmallHoles(mask: Uint8Array, width: number, height: number, maxArea
         visited[neighbor] = 1
         queue[tail++] = neighbor
       }
+      if (processedPixels >= nextPixelReport) {
+        onProgress?.((start + processedPixels) / (2 * mask.length))
+        nextPixelReport += progressInterval
+      }
     }
-    if (!touchesBorder && tail < maxArea) {
+    if (!touchesBorder) {
       for (let index = 0; index < tail; index++) mask[queue[index]!] = 1
     }
   }
+  onProgress?.(1)
 }
 
-function removeSmallObjects(mask: Uint8Array, width: number, height: number, minArea: number): void {
+function removeSmallObjects(
+  mask: Uint8Array,
+  width: number,
+  height: number,
+  minArea: number,
+  onProgress?: (progress: number) => void,
+): void {
   const visited = new Uint8Array(mask.length)
   const queue = new Int32Array(mask.length)
+  let processedPixels = 0
+  const progressInterval = Math.max(1, Math.floor(mask.length / 100))
+  let nextScanReport = 0
+  let nextPixelReport = progressInterval
   for (let start = 0; start < mask.length; start++) {
+    if (start >= nextScanReport) {
+      onProgress?.((start + processedPixels) / (2 * mask.length))
+      nextScanReport += progressInterval
+    }
     if (mask[start] === 0 || visited[start] === 1) continue
 
     let head = 0
@@ -334,6 +606,7 @@ function removeSmallObjects(mask: Uint8Array, width: number, height: number, min
     visited[start] = 1
     while (head < tail) {
       const pixel = queue[head++]!
+      processedPixels++
       const y = Math.floor(pixel / width)
       const neighbors = [pixel - width, pixel + width, pixel - 1, pixel + 1]
       for (const neighbor of neighbors) {
@@ -343,11 +616,16 @@ function removeSmallObjects(mask: Uint8Array, width: number, height: number, min
         visited[neighbor] = 1
         queue[tail++] = neighbor
       }
+      if (processedPixels >= nextPixelReport) {
+        onProgress?.((start + processedPixels) / (2 * mask.length))
+        nextPixelReport += progressInterval
+      }
     }
     if (tail < minArea) {
       for (let index = 0; index < tail; index++) mask[queue[index]!] = 0
     }
   }
+  onProgress?.(1)
 }
 
 /**
@@ -358,6 +636,7 @@ export function estimateStainVectors(
   rgba: ArrayLike<number>,
   foreground?: ArrayLike<number>,
   stainCount: StainCount = 2,
+  onProgress?: (progress: number) => void,
 ): StainVectors {
   if (stainCount !== 2 && stainCount !== 3) {
     throw new RangeError('The stain count must be two or three.')
@@ -374,9 +653,13 @@ export function estimateStainVectors(
   const greens = new Float32Array(capacity)
   const blues = new Float32Array(capacity)
   const rootThree = Math.sqrt(3)
+  const progressInterval = Math.max(1, Math.floor(capacity / 100))
   let count = 0
 
   for (let pixel = 0; pixel < pixelCount; pixel += stride) {
+    if (pixel % (stride * progressInterval) === 0) {
+      onProgress?.(0.2 * pixel / pixelCount)
+    }
     const offset = pixel * 4
     if (foreground && foreground[pixel] === 0) continue
     if (rgba[offset + 3]! < 128) continue
@@ -394,6 +677,7 @@ export function estimateStainVectors(
     blues[count] = blue
     count++
   }
+  onProgress?.(0.2)
 
   if (count < stainCount * 3) {
     const countLabel = stainCount === 2 ? 'two' : 'three'
@@ -405,6 +689,9 @@ export function estimateStainVectors(
   for (let i = 0; i < count; i++) {
     meanX += xs[i]!
     meanY += ys[i]!
+    if (i % progressInterval === 0) {
+      onProgress?.(0.2 + 0.05 * i / count)
+    }
   }
   meanX /= count
   meanY /= count
@@ -419,6 +706,9 @@ export function estimateStainVectors(
     if (distance > firstDistance) {
       firstDistance = distance
       first = i
+    }
+    if (i % progressInterval === 0) {
+      onProgress?.(0.25 + 0.05 * i / count)
     }
   }
   centers.push({ x: xs[first]!, y: ys[first]! })
@@ -436,6 +726,9 @@ export function estimateStainVectors(
       if (nearestDistance > nextDistance) {
         nextDistance = nearestDistance
         next = i
+      }
+      if (i % progressInterval === 0) {
+        onProgress?.(0.3 + 0.1 * (centers.length - 1 + i / count) / (stainCount - 1))
       }
     }
     if (next < 0 || nextDistance < 0.0036) {
@@ -473,6 +766,7 @@ export function estimateStainVectors(
           y: sumsY[stain]! / clusterCounts[stain]!,
         }
       }
+      onProgress?.(0.4 + 0.5 * (iteration + 1) / 12)
     }
   }
 
@@ -496,6 +790,9 @@ export function estimateStainVectors(
     sumsGreen[stain] = sumsGreen[stain]! + greens[i]!
     sumsBlue[stain] = sumsBlue[stain]! + blues[i]!
     clusterCounts[stain] = clusterCounts[stain]! + 1
+    if (i % progressInterval === 0) {
+      onProgress?.(0.9 + 0.09 * i / count)
+    }
   }
 
   const vectors: { center: { x: number; y: number }; vector: StainVector }[] = []
@@ -537,8 +834,10 @@ export function estimateStainVectors(
   }
 
   if (stainCount === 2) {
+    onProgress?.(1)
     return [vectors[0]!.vector, vectors[1]!.vector]
   }
+  onProgress?.(1)
   return [vectors[0]!.vector, vectors[1]!.vector, vectors[2]!.vector]
 }
 

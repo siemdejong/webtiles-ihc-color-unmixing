@@ -8,6 +8,7 @@ import {
   foregroundMask,
   largestForegroundComponent,
   selectForegroundPatches,
+  selectLevelForTargetMpp,
   unmixPixels,
   type StainVectors,
 } from '../src/unmixing'
@@ -60,21 +61,36 @@ class ResultWorker extends EventTarget implements Worker {
   onmessage: Worker['onmessage'] = null
   onmessageerror: Worker['onmessageerror'] = null
 
-  constructor(private readonly vectors: StainVectors) {
+  constructor(
+    private readonly vectors: StainVectors,
+    private readonly resultGate?: Promise<void>,
+    private readonly progress?: number,
+  ) {
     super()
   }
 
   postMessage(_message: unknown, _options?: StructuredSerializeOptions | Transferable[]): void {
-    queueMicrotask(() => {
+    if (this.progress !== undefined) {
+      this.dispatchEvent(new MessageEvent('message', {
+        data: { type: 'progress', progress: this.progress },
+      }))
+    }
+    const respond = () => {
       this.dispatchEvent(new MessageEvent('message', { data: { type: 'result', vectors: this.vectors } }))
-    })
+    }
+    if (this.resultGate) void this.resultGate.then(respond)
+    else queueMicrotask(respond)
   }
 
   terminate(): void {}
 }
 
-function resultWorker(vectors: StainVectors): Worker {
-  return new ResultWorker(vectors)
+function resultWorker(
+  vectors: StainVectors,
+  resultGate?: Promise<void>,
+  progress?: number,
+): Worker {
+  return new ResultWorker(vectors, resultGate, progress)
 }
 
 function toolbarButton(toolbar: HTMLElement, control: string): HTMLButtonElement {
@@ -85,7 +101,8 @@ function toolbarButton(toolbar: HTMLElement, control: string): HTMLButtonElement
 
 describe('IHC color unmixing', () => {
   it('finds two distinct, normalized stain vectors from low-density variation', () => {
-    const vectors = estimateStainVectors(stainedPixels())
+    const progress: number[] = []
+    const vectors = estimateStainVectors(stainedPixels(), undefined, 2, (value) => progress.push(value))
     expect(vectors).toHaveLength(2)
     expect(Math.hypot(...vectors[0])).toBeCloseTo(1)
     expect(Math.hypot(...vectors[1])).toBeCloseTo(1)
@@ -94,6 +111,8 @@ describe('IHC color unmixing', () => {
       vectors[0][1] - vectors[1][1],
       vectors[0][2] - vectors[1][2],
     )).toBeGreaterThan(0.08)
+    expect(progress.at(-1)).toBe(1)
+    expect(progress.every((value, index) => index === 0 || value >= progress[index - 1]!)).toBe(true)
   })
 
   it('estimates three distinct normalized stain vectors', () => {
@@ -138,6 +157,92 @@ describe('IHC color unmixing', () => {
     expect(mask[64 * width + 64]).toBe(1)
     expect(mask[4 * width + 4]).toBe(0)
     expect(mask.reduce((sum, pixel) => sum + pixel, 0)).toBeGreaterThan(8_000)
+  })
+
+  it('finds large light-pink tissue regions on a white background', () => {
+    const width = 192
+    const height = 192
+    const image = new Uint8ClampedArray(width * height * 4)
+    for (let offset = 0; offset < image.length; offset += 4) image.set([255, 255, 255, 255], offset)
+    for (let y = 16; y < 176; y++) {
+      for (let x = 16; x < 176; x++) {
+        image.set([255, 225, 235, 255], (y * width + x) * 4)
+      }
+    }
+
+    const mask = foregroundMask(image, width, height)
+
+    expect(mask[96 * width + 96]).toBe(1)
+    expect(mask[4 * width + 4]).toBe(0)
+  })
+
+  it('detects pale-pink tissue when grayscale edge contrast is subtle', () => {
+    const width = 96
+    const height = 96
+    const image = new Uint8ClampedArray(width * height * 4)
+    for (let offset = 0; offset < image.length; offset += 4) image.set([255, 255, 255, 255], offset)
+    for (let y = 16; y < 80; y++) {
+      for (let x = 16; x < 80; x++) {
+        image.set([255, 240, 245, 255], (y * width + x) * 4)
+      }
+    }
+
+    const progress: number[] = []
+    const mask = foregroundMask(image, width, height, (value) => progress.push(value))
+
+    expect(mask[48 * width + 48]).toBe(1)
+    expect(mask[4 * width + 4]).toBe(0)
+    expect(progress.at(-1)).toBe(1)
+    expect(progress.every((value, index) => index === 0 || value >= progress[index - 1]!)).toBe(true)
+  })
+
+  it('detects pale-pink tissue with a rounded boundary', () => {
+    const width = 128
+    const height = 128
+    const image = new Uint8ClampedArray(width * height * 4)
+    for (let offset = 0; offset < image.length; offset += 4) image.set([255, 255, 255, 255], offset)
+    for (let y = 0; y < height; y++) {
+      for (let x = 0; x < width; x++) {
+        if ((x - 64) ** 2 + (y - 64) ** 2 > 42 ** 2) continue
+        image.set([255, 240, 245, 255], (y * width + x) * 4)
+      }
+    }
+
+    const mask = foregroundMask(image, width, height)
+
+    expect(mask[64 * width + 64]).toBe(1)
+  })
+
+  it('detects foreground that reaches the thumbnail edge', () => {
+    const width = 192
+    const height = 192
+    const image = new Uint8ClampedArray(width * height * 4)
+    for (let offset = 0; offset < image.length; offset += 4) image.set([255, 255, 255, 255], offset)
+    for (let y = 24; y < 168; y++) {
+      for (let x = 0; x < 96; x++) {
+        image.set([255, 225, 235, 255], (y * width + x) * 4)
+      }
+    }
+
+    const mask = foregroundMask(image, width, height)
+
+    expect(mask[96 * width + 48]).toBe(1)
+  })
+
+  it('does not discard tissue solely because the thumbnail has fewer than 1,600 pixels', () => {
+    const width = 96
+    const height = 96
+    const image = new Uint8ClampedArray(width * height * 4)
+    for (let offset = 0; offset < image.length; offset += 4) image.set([255, 255, 255, 255], offset)
+    for (let y = 36; y < 60; y++) {
+      for (let x = 36; x < 60; x++) {
+        image.set([255, 225, 235, 255], (y * width + x) * 4)
+      }
+    }
+
+    const mask = foregroundMask(image, width, height)
+
+    expect(mask[48 * width + 48]).toBe(1)
   })
 
   it('estimates vectors from foreground pixels only', () => {
@@ -189,6 +294,18 @@ describe('IHC color unmixing', () => {
     expect(largest.reduce((sum, pixel) => sum + pixel, 0)).toBe(100)
     expect(largest[5 * width + 5]).toBe(1)
     expect(largest[21 * width + 21]).toBe(0)
+  })
+
+  it('selects the pyramid level closest to 5 microns per pixel', () => {
+    const levels = [1, 2, 4, 8, 16, 32].map((downsample) => ({ downsample }))
+
+    expect(selectLevelForTargetMpp(levels, { x: 0.25, y: 0.25 })).toBe(4)
+  })
+
+  it('uses the coarsest pyramid level when MPP metadata is unavailable', () => {
+    const levels = [1, 2, 4, 8].map((downsample) => ({ downsample }))
+
+    expect(selectLevelForTargetMpp(levels, null)).toBe(3)
   })
 
   it('reconstructs one stain while preserving transparent pixels', () => {
@@ -304,6 +421,57 @@ describe('IHC color unmixing', () => {
     toolbarButton(toolbar, 'original-all').click()
     expect(toolbarButton(toolbar, 'original-all').getAttribute('aria-pressed')).toBe('true')
 
+    mountedToolbar.dispose()
+    ctx.dispose()
+    expect(ctx.mock.errors).toEqual([])
+  })
+
+  it('shows foreground progress while the estimator worker is running', async () => {
+    const vectors = [
+      [0.75, 0.6, 0.25],
+      [0.2, 0.55, 0.8],
+    ] as const
+    let finishEstimate!: () => void
+    const estimateGate = new Promise<void>((resolve) => {
+      finishEstimate = resolve
+    })
+    let workerCreations = 0
+    const ctx = createMockPluginContext({
+      manifest: { id: manifest.id },
+      info: { slideKey: 'mock:progress-slide' },
+      workers: {
+        create: () => {
+          workerCreations++
+          return resultWorker(vectors, estimateGate, 37)
+        },
+      },
+    })
+    await plugin.onload(ctx)
+    const session = await fireSessionOpen(ctx)
+    const toolbar = document.createElement('div')
+    const mountedToolbar = ctx.mock.mountSlot('pane.toolbar', toolbar, session)
+    const progress = toolbar.querySelector<HTMLElement>('[role="status"]')
+    if (!progress) throw new Error('Missing foreground progress indicator.')
+    const progressBar = progress.querySelector<HTMLElement>('[role="progressbar"]')
+    if (!progressBar) throw new Error('Missing foreground progress bar.')
+    expect(progressBar.getAttribute('aria-label')).toBe('Calculating foreground')
+    expect(progressBar.getAttribute('aria-valuenow')).toBe('0')
+
+    expect(progress.hidden).toBe(true)
+    toolbarButton(toolbar, 'stain-a').click()
+    expect(progress.hidden).toBe(false)
+    expect(progress.textContent).toContain('Calculating foreground')
+
+    await new Promise((resolve) => setTimeout(resolve, 0))
+    expect(workerCreations).toBe(1)
+    expect(progressBar.getAttribute('aria-valuenow')).toBe('37')
+    expect(progressBar.getAttribute('aria-valuetext')).toBe('37%')
+    expect(progress.querySelector<HTMLElement>('.wt-ihc-color-unmixing-progress-indicator')?.style.width)
+      .toBe('37%')
+    finishEstimate()
+    await new Promise((resolve) => setTimeout(resolve, 0))
+
+    expect(progress.hidden).toBe(true)
     mountedToolbar.dispose()
     ctx.dispose()
     expect(ctx.mock.errors).toEqual([])
