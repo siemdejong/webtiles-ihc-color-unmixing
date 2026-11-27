@@ -267,11 +267,16 @@ describe('IHC color unmixing', () => {
     const toolbar = document.createElement('div')
     const mountedToolbar = ctx.mock.mountSlot('pane.toolbar', toolbar, session)
 
-    expect(toolbarButton(toolbar, 'stain-count').textContent).toBe('2')
+    expect(toolbarButton(toolbar, 'stain-count').textContent).toBe('2 stains')
+    expect(toolbarButton(toolbar, 'stain-count').getAttribute('aria-label')).toBe('Switch to 3-stain mode')
+    expect(toolbarButton(toolbar, 'stain-a').textContent).toBe('Stain A')
+    expect(toolbarButton(toolbar, 'stain-a').getAttribute('aria-label')).toBe('Show only Stain A')
     expect(toolbarButton(toolbar, 'stain-c').hidden).toBe(true)
     toolbarButton(toolbar, 'stain-count').click()
     await new Promise((resolve) => setTimeout(resolve, 0))
-    expect(toolbarButton(toolbar, 'stain-count').textContent).toBe('3')
+    expect(toolbarButton(toolbar, 'stain-count').textContent).toBe('3 stains')
+    expect(toolbarButton(toolbar, 'stain-count').getAttribute('aria-label')).toBe('Switch to 2-stain mode')
+    expect(toolbarButton(toolbar, 'stain-a').getAttribute('aria-label')).toBe('Add Stain A')
     expect(toolbarButton(toolbar, 'stain-c').hidden).toBe(false)
 
     toolbarButton(toolbar, 'stain-a').click()
@@ -287,7 +292,7 @@ describe('IHC color unmixing', () => {
     expect(session.mock.tileFilters.at(-1)?.params).toEqual({ vectors: threeVectors, selection: 7 })
     expect(toolbarButton(toolbar, 'original-all').textContent).toBe('Original')
     toolbarButton(toolbar, 'original-all').click()
-    expect(toolbarButton(toolbar, 'original-all').textContent).toBe('All')
+    expect(toolbarButton(toolbar, 'original-all').textContent).toBe('All stains')
 
     mountedToolbar.dispose()
     ctx.dispose()
@@ -321,7 +326,7 @@ describe('IHC color unmixing', () => {
       'Select stain view',
     ])
     expect(ctx.mock.slots.map((slot) => slot.definition.id)).toEqual(['stain-controls'])
-    expect(toolbarButton(toolbar, 'stain-count').textContent).toBe('2')
+    expect(toolbarButton(toolbar, 'stain-count').textContent).toBe('2 stains')
     expect(toolbarButton(toolbar, 'stain-c').hidden).toBe(true)
 
     toolbarButton(toolbar, 'stain-a').click()

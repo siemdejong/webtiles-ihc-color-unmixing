@@ -81,19 +81,16 @@ export default definePlugin({
         const toolbar = el.ownerDocument.createElement('div')
         toolbar.className = 'wt-ihc-color-unmixing-toolbar'
         const originalAllButton = createToolbarButton(el, 'all', 'wt-ihc-color-unmixing-action')
-        const countButton = createToolbarButton(el, '2', 'wt-ihc-color-unmixing-action')
+        const countButton = createToolbarButton(el, '2 stains', 'wt-ihc-color-unmixing-action')
         const stainButtons = [
-          createToolbarButton(el, 'A', 'wt-ihc-color-unmixing-stain'),
-          createToolbarButton(el, 'B', 'wt-ihc-color-unmixing-stain'),
-          createToolbarButton(el, 'C', 'wt-ihc-color-unmixing-stain'),
+          createToolbarButton(el, 'Stain A', 'wt-ihc-color-unmixing-stain'),
+          createToolbarButton(el, 'Stain B', 'wt-ihc-color-unmixing-stain'),
+          createToolbarButton(el, 'Stain C', 'wt-ihc-color-unmixing-stain'),
         ]
         originalAllButton.dataset.wtControl = 'original-all'
         countButton.dataset.wtControl = 'stain-count'
-        countButton.setAttribute('aria-label', 'Toggle between two and three stains')
         for (const [index, button] of stainButtons.entries()) {
           button.dataset.wtControl = `stain-${'abc'[index]}`
-          button.setAttribute('aria-label', `Toggle Stain ${'ABC'[index]}`)
-          button.title = `Toggle Stain ${'ABC'[index]}`
         }
         toolbar.append(originalAllButton, countButton, ...stainButtons)
         el.append(toolbar)
@@ -105,20 +102,36 @@ export default definePlugin({
           const allStains = (1 << current.stainCount) - 1
           const showingOriginal = current.mode === 'original'
           const showingAll = current.stainCount === 3 && selection === allStains
-          originalAllButton.textContent = current.stainCount === 2 || showingAll ? 'Original' : 'All'
-          originalAllButton.title = current.stainCount === 2 || showingAll
-            ? 'Show original'
-            : 'Show all active stains'
+          const showOriginal = current.stainCount === 2 || showingAll
+          originalAllButton.textContent = showOriginal ? 'Original' : 'All stains'
+          originalAllButton.title = showOriginal ? 'Show original slide' : 'Show all three stains'
+          originalAllButton.setAttribute(
+            'aria-label',
+            showOriginal ? 'Show original slide' : 'Show all three stains',
+          )
           originalAllButton.setAttribute(
             'aria-pressed',
             String(current.stainCount === 2 ? showingOriginal : showingAll),
           )
-          countButton.textContent = String(current.stainCount)
-          countButton.title = `Use ${current.stainCount} stains; click to switch to ${current.stainCount === 2 ? 3 : 2}`
+          const nextStainCount = current.stainCount === 2 ? 3 : 2
+          countButton.textContent = `${current.stainCount} stains`
+          countButton.title = `Using ${current.stainCount} stains; click to use ${nextStainCount}`
+          countButton.setAttribute('aria-label', `Switch to ${nextStainCount}-stain mode`)
           countButton.setAttribute('aria-pressed', String(current.stainCount === 3))
           stainButtons[2]!.hidden = current.stainCount === 2
           for (let index = 0; index < stainButtons.length; index++) {
-            stainButtons[index]!.setAttribute('aria-pressed', String(Boolean(selection & (1 << index))))
+            const button = stainButtons[index]!
+            const selected = Boolean(selection & (1 << index))
+            button.setAttribute('aria-pressed', String(selected))
+            button.setAttribute(
+              'aria-label',
+              current.stainCount === 2
+                ? `Show only Stain ${'ABC'[index]}`
+                : `${selected ? 'Remove' : 'Add'} Stain ${'ABC'[index]}`,
+            )
+            button.title = current.stainCount === 2
+              ? `Show only Stain ${'ABC'[index]}`
+              : `${selected ? 'Remove' : 'Add'} Stain ${'ABC'[index]}`
           }
         }
 

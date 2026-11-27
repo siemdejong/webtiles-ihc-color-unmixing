@@ -1,29 +1,58 @@
 .wt-ihc-color-unmixing-toolbar {
   display: flex;
   align-items: center;
-  gap: 0.25rem;
+  gap: 0.35rem;
 }
 
 .wt-ihc-color-unmixing-action {
+  min-height: 2rem;
+  padding: 0.3rem 0.65rem;
+  border: 1px solid currentColor;
+  border-radius: 999px;
+  background: transparent;
+  color: inherit;
   font: inherit;
+  font-size: 0.8rem;
+  font-weight: 600;
+  line-height: 1;
+  cursor: pointer;
+  transition: background-color 120ms ease, transform 120ms ease;
 }
 
 .wt-ihc-color-unmixing-stain {
-  display: inline-grid;
-  width: 1.75rem;
-  height: 1.75rem;
-  place-items: center;
-  padding: 0;
+  min-height: 2rem;
+  padding: 0.3rem 0.55rem;
   border: 1px solid currentColor;
-  border-radius: 50%;
+  border-radius: 0.6rem;
+  background: transparent;
   color: inherit;
   font: inherit;
+  font-size: 0.8rem;
+  line-height: 1;
   cursor: pointer;
+  transition: background-color 120ms ease, transform 120ms ease;
+}
+
+.wt-ihc-color-unmixing-action:hover,
+.wt-ihc-color-unmixing-stain:hover {
+  background: color-mix(in srgb, currentColor 10%, transparent);
+}
+
+.wt-ihc-color-unmixing-action:active,
+.wt-ihc-color-unmixing-stain:active {
+  transform: translateY(1px);
+}
+
+.wt-ihc-color-unmixing-action:focus-visible,
+.wt-ihc-color-unmixing-stain:focus-visible {
+  outline: 2px solid currentColor;
+  outline-offset: 2px;
 }
 
 .wt-ihc-color-unmixing-stain[aria-pressed='true'] {
-  outline: 2px solid currentColor;
-  outline-offset: 1px;
+  background: color-mix(in srgb, currentColor 28%, transparent);
+  box-shadow: inset 0 0 0 1px currentColor;
+  font-weight: 600;
 }
 
 .wt-ihc-color-unmixing-stain[hidden] {
