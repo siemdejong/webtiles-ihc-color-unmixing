@@ -32,6 +32,28 @@ function stainedPixels(): Uint8ClampedArray {
   return new Uint8ClampedArray(rgba)
 }
 
+class ResultWorker extends EventTarget implements Worker {
+  onerror: Worker['onerror'] = null
+  onmessage: Worker['onmessage'] = null
+  onmessageerror: Worker['onmessageerror'] = null
+
+  constructor(private readonly vectors: { stainA: [number, number, number]; stainB: [number, number, number] }) {
+    super()
+  }
+
+  postMessage(_message: unknown, _options?: StructuredSerializeOptions | Transferable[]): void {
+    queueMicrotask(() => {
+      this.dispatchEvent(new MessageEvent('message', { data: { type: 'result', vectors: this.vectors } }))
+    })
+  }
+
+  terminate(): void {}
+}
+
+function resultWorker(vectors: { stainA: [number, number, number]; stainB: [number, number, number] }): Worker {
+  return new ResultWorker(vectors)
+}
+
 describe('IHC color unmixing', () => {
   it('finds two distinct, normalized stain vectors from low-density variation', () => {
     const vectors = estimateStainVectors(stainedPixels())
@@ -148,10 +170,22 @@ describe('IHC color unmixing', () => {
     }
   })
 
-  it('offers toolbar buttons for the stain views and releases them on unload', async () => {
+  it('estimates and stores vectors from a stain button, and releases buttons on unload', async () => {
+    const storedVectors: { stainA: [number, number, number]; stainB: [number, number, number] } = {
+      stainA: [0.75, 0.6, 0.25],
+      stainB: [0.2, 0.55, 0.8],
+    }
+    let workerCreations = 0
     const ctx = createMockPluginContext({
       manifest: { id: manifest.id },
+      info: { slideKey: 'mock:slide' },
       answers: { quickPick: (items) => items[0]?.value },
+      workers: {
+        create: () => {
+          workerCreations++
+          return resultWorker(storedVectors)
+        },
+      },
     })
     await plugin.onload(ctx)
     const session = await fireSessionOpen(ctx)
@@ -161,7 +195,6 @@ describe('IHC color unmixing', () => {
       'Select stain view',
     ])
     expect(ctx.mock.buttons.map((button) => button.definition.title)).toEqual([
-      'Estimate stain vectors',
       'Show original',
       'Show Stain A',
       'Show Stain B',
@@ -172,7 +205,18 @@ describe('IHC color unmixing', () => {
     expect(ctx.mock.buttons.find((button) => button.definition.id === 'show-original')
       ?.definition.isActive?.(session)).toBe(true)
     ctx.mock.clickButton('show-stain-a', session)
-    expect(ctx.mock.notifications.at(-1)?.message).toContain('Estimate stain vectors')
+    await new Promise((resolve) => setTimeout(resolve, 0))
+    expect(session.mock.tileFilters).toHaveLength(1)
+    expect(session.mock.tileFilters[0]?.params).toEqual({ vectors: storedVectors, mode: 'stainA' })
+    expect(ctx.mock.storage.slideData(session.info.slideKey)['stain-vectors'])
+      .toEqual({ schemaVersion: 1, vectors: storedVectors })
+    expect(workerCreations).toBe(1)
+    expect(ctx.mock.buttons.find((button) => button.definition.id === 'show-stain-a')
+      ?.definition.isActive?.(session)).toBe(true)
+    ctx.mock.clickButton('show-stain-b', session)
+    await new Promise((resolve) => setTimeout(resolve, 0))
+    expect(session.mock.tileFilters[0]?.params).toEqual({ vectors: storedVectors, mode: 'stainB' })
+    expect(workerCreations).toBe(1)
 
     await ctx.commands.execute(`${manifest.id}:select-view`)
     expect(ctx.mock.dialogs.filter((dialog) => dialog.kind === 'quickPick').map(

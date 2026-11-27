@@ -9,5 +9,5 @@
   "author": "Siem de Jong",
   "authorUrl": "https://github.com/siemdejong",
   "repository": "siemdejong/webtiles-ihc-color-unmixing",
-  "permissions": ["slide-pixels"]
+  "permissions": ["slide-pixels", "storage"]
 }
