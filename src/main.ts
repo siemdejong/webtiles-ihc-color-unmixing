@@ -99,20 +99,11 @@ export default definePlugin({
           const current = states.get(session)
           if (!current) return
           const selection = typeof current.mode === 'number' ? current.mode : 0
-          const allStains = (1 << current.stainCount) - 1
           const showingOriginal = current.mode === 'original'
-          const showingAll = current.stainCount === 3 && selection === allStains
-          const showOriginal = current.stainCount === 2 || showingAll
-          originalAllButton.textContent = showOriginal ? 'Original' : 'All stains'
-          originalAllButton.title = showOriginal ? 'Show original slide' : 'Show all three stains'
-          originalAllButton.setAttribute(
-            'aria-label',
-            showOriginal ? 'Show original slide' : 'Show all three stains',
-          )
-          originalAllButton.setAttribute(
-            'aria-pressed',
-            String(current.stainCount === 2 ? showingOriginal : showingAll),
-          )
+          originalAllButton.textContent = 'Original'
+          originalAllButton.title = 'Show original slide'
+          originalAllButton.setAttribute('aria-label', 'Show original slide')
+          originalAllButton.setAttribute('aria-pressed', String(showingOriginal))
           const nextStainCount = current.stainCount === 2 ? 3 : 2
           countButton.textContent = `${current.stainCount} stains`
           countButton.title = `Using ${current.stainCount} stains; click to use ${nextStainCount}`
@@ -143,14 +134,8 @@ export default definePlugin({
         })
 
         host.scope.registerDomEvent(originalAllButton, 'click', () => {
-          const selection = typeof state.mode === 'number' ? state.mode : 0
-          const allStains = (1 << state.stainCount) - 1
-          if (state.stainCount === 2 || selection === allStains) {
-            state.operation++
-            setView(session, state, 'original')
-          } else {
-            void updateSelection(ctx, session, state, estimates, allStains as StainSelection, false)
-          }
+          state.operation++
+          setView(session, state, 'original')
         })
         host.scope.registerDomEvent(countButton, 'click', () => {
           void toggleStainCount(ctx, session, state, estimates)
@@ -446,6 +431,8 @@ function waitForEstimate(
 }
 
 function setView(session: SlideSessionApi, state: SessionState, mode: ViewMode): void {
+  const allStains = (1 << state.stainCount) - 1
+  if (state.stainCount === 3 && mode === allStains) mode = 'original'
   if (mode === 'original') {
     state.filter?.dispose()
     state.filter = undefined

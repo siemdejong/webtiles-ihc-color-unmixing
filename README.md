@@ -10,9 +10,8 @@ It follows the HSD-space clustering approach described by Geijs et al. in
 2. Open a slide with two or three distinguishable stains.
 3. Use the **2 / 3** toolbar toggle to switch the stain model; it estimates and saves vectors for that count. Toggle
    the circular **A**, **B** and, in three-stain mode, **C** controls to choose what to display. In two-stain mode,
-   A and B are mutually exclusive; the original slide shows both stains together. In three-stain mode, any combination
-   can be selected. In three-stain mode, **All** and **Original** share a button that switches between all three
-   unmixed stains and the unmodified slide; in two-stain mode, that button shows the original slide.
+   A and B are mutually exclusive; the original slide shows both stains together. In three-stain mode, selecting all
+   three stains shows the original slide; the **Original** button always restores the unmodified slide.
 4. **Estimate stain vectors** lets you choose the stain count and then opens a view chooser. **Select stain view**
    provides the same combinations as a list.
 
