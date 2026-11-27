@@ -5,7 +5,7 @@
   "version": "0.1.0",
   "apiVersion": "^0.1.0",
   "minAppVersion": "0.2.1",
-  "description": "Estimate two stain vectors and select the original or either unmixed whole-slide channel.",
+  "description": "Estimate two or three stain vectors and view selected unmixed whole-slide stains.",
   "author": "Siem de Jong",
   "authorUrl": "https://github.com/siemdejong",
   "repository": "siemdejong/webtiles-ihc-color-unmixing",

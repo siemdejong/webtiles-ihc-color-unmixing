@@ -1,0 +1,31 @@
+.wt-ihc-color-unmixing-toolbar {
+  display: flex;
+  align-items: center;
+  gap: 0.25rem;
+}
+
+.wt-ihc-color-unmixing-action {
+  font: inherit;
+}
+
+.wt-ihc-color-unmixing-stain {
+  display: inline-grid;
+  width: 1.75rem;
+  height: 1.75rem;
+  place-items: center;
+  padding: 0;
+  border: 1px solid currentColor;
+  border-radius: 50%;
+  color: inherit;
+  font: inherit;
+  cursor: pointer;
+}
+
+.wt-ihc-color-unmixing-stain[aria-pressed='true'] {
+  outline: 2px solid currentColor;
+  outline-offset: 1px;
+}
+
+.wt-ihc-color-unmixing-stain[hidden] {
+  display: none;
+}

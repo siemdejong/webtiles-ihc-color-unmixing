@@ -9,6 +9,7 @@ import {
   largestForegroundComponent,
   selectForegroundPatches,
   unmixPixels,
+  type StainVectors,
 } from '../src/unmixing'
 
 function stainedPixels(): Uint8ClampedArray {
@@ -32,12 +33,34 @@ function stainedPixels(): Uint8ClampedArray {
   return new Uint8ClampedArray(rgba)
 }
 
+function threeStainedPixels(): Uint8ClampedArray {
+  const rgba: number[] = []
+  const stains = [
+    { vector: [0.8, 0.5, 0.2], amount: [0.7, 0.9, 1.1, 1.4] },
+    { vector: [0.2, 0.7, 0.6], amount: [0.7, 0.9, 1.1, 1.4] },
+    { vector: [0.1, 0.2, 0.97], amount: [0.7, 0.9, 1.1, 1.4] },
+  ]
+  for (const stain of stains) {
+    for (const amount of stain.amount) {
+      for (let repeat = 0; repeat < 8; repeat++) {
+        rgba.push(
+          Math.round(255 * Math.exp(-stain.vector[0]! * amount)),
+          Math.round(255 * Math.exp(-stain.vector[1]! * amount)),
+          Math.round(255 * Math.exp(-stain.vector[2]! * amount)),
+          255,
+        )
+      }
+    }
+  }
+  return new Uint8ClampedArray(rgba)
+}
+
 class ResultWorker extends EventTarget implements Worker {
   onerror: Worker['onerror'] = null
   onmessage: Worker['onmessage'] = null
   onmessageerror: Worker['onmessageerror'] = null
 
-  constructor(private readonly vectors: { stainA: [number, number, number]; stainB: [number, number, number] }) {
+  constructor(private readonly vectors: StainVectors) {
     super()
   }
 
@@ -50,28 +73,52 @@ class ResultWorker extends EventTarget implements Worker {
   terminate(): void {}
 }
 
-function resultWorker(vectors: { stainA: [number, number, number]; stainB: [number, number, number] }): Worker {
+function resultWorker(vectors: StainVectors): Worker {
   return new ResultWorker(vectors)
+}
+
+function toolbarButton(toolbar: HTMLElement, control: string): HTMLButtonElement {
+  const button = toolbar.querySelector<HTMLButtonElement>(`[data-wt-control="${control}"]`)
+  if (!button) throw new Error(`Missing toolbar control "${control}".`)
+  return button
 }
 
 describe('IHC color unmixing', () => {
   it('finds two distinct, normalized stain vectors from low-density variation', () => {
     const vectors = estimateStainVectors(stainedPixels())
-    expect(Math.hypot(...vectors.stainA)).toBeCloseTo(1)
-    expect(Math.hypot(...vectors.stainB)).toBeCloseTo(1)
+    expect(vectors).toHaveLength(2)
+    expect(Math.hypot(...vectors[0])).toBeCloseTo(1)
+    expect(Math.hypot(...vectors[1])).toBeCloseTo(1)
     expect(Math.hypot(
-      vectors.stainA[0] - vectors.stainB[0],
-      vectors.stainA[1] - vectors.stainB[1],
-      vectors.stainA[2] - vectors.stainB[2],
+      vectors[0][0] - vectors[1][0],
+      vectors[0][1] - vectors[1][1],
+      vectors[0][2] - vectors[1][2],
     )).toBeGreaterThan(0.08)
   })
 
-  it('rejects samples without two distinguishable stains', () => {
+  it('estimates three distinct normalized stain vectors', () => {
+    const vectors = estimateStainVectors(threeStainedPixels(), undefined, 3)
+    expect(vectors).toHaveLength(3)
+    for (const vector of vectors) expect(Math.hypot(...vector)).toBeCloseTo(1)
+    for (let first = 0; first < vectors.length; first++) {
+      for (let second = first + 1; second < vectors.length; second++) {
+        expect(Math.hypot(
+          vectors[first]![0] - vectors[second]![0],
+          vectors[first]![1] - vectors[second]![1],
+          vectors[first]![2] - vectors[second]![2],
+        )).toBeGreaterThan(0.08)
+      }
+    }
+  })
+
+  it('rejects samples without the requested number of distinguishable stains', () => {
     const singleStain = new Uint8ClampedArray(16 * 4)
     for (let offset = 0; offset < singleStain.length; offset += 4) {
       singleStain.set([80, 100, 180, 255], offset)
     }
     expect(() => estimateStainVectors(singleStain)).toThrow(/two distinguishable stain colors/)
+    expect(() => estimateStainVectors(stainedPixels(), undefined, 3))
+      .toThrow(/three distinguishable stain colors/)
   })
 
   it('finds tissue foreground while excluding the white slide background', () => {
@@ -145,14 +192,14 @@ describe('IHC color unmixing', () => {
   })
 
   it('reconstructs one stain while preserving transparent pixels', () => {
-    const vectors = {
-      stainA: [0.75, 0.6, 0.25] as [number, number, number],
-      stainB: [0.2, 0.55, 0.8] as [number, number, number],
-    }
+    const vectors = [
+      [0.75, 0.6, 0.25],
+      [0.2, 0.55, 0.8],
+    ] as const
     const hAmount = 0.8
     const stainBAmount = 0.6
-    const mixed = vectors.stainA.map((component, index) =>
-      component * hAmount + vectors.stainB[index]! * stainBAmount,
+    const mixed = vectors[0].map((component, index) =>
+      component * hAmount + vectors[1][index]! * stainBAmount,
     )
     const rgba = new Uint8ClampedArray([
       ...mixed.map((density) => Math.round(255 * Math.exp(-density))),
@@ -161,20 +208,97 @@ describe('IHC color unmixing', () => {
     ])
     const originalTransparentPixel = [...rgba.slice(4)]
 
-    unmixPixels(rgba, vectors, 'stainB')
+    unmixPixels(rgba, vectors, 2)
 
     expect([...rgba.slice(4)]).toEqual(originalTransparentPixel)
-    const expectedStainB = vectors.stainB.map((component) => Math.round(255 * Math.exp(-component * stainBAmount)))
+    const expectedStainB = vectors[1].map((component) => Math.round(255 * Math.exp(-component * stainBAmount)))
     for (const [index, expected] of expectedStainB.entries()) {
       expect(Math.abs(rgba[index]! - expected)).toBeLessThan(2)
     }
   })
 
-  it('estimates and stores vectors from a stain button, and releases buttons on unload', async () => {
-    const storedVectors: { stainA: [number, number, number]; stainB: [number, number, number] } = {
-      stainA: [0.75, 0.6, 0.25],
-      stainB: [0.2, 0.55, 0.8],
-    }
+  it('reconstructs selected pairs and all three stains', () => {
+    const vectors = [
+      [0.8, 0.5, 0.2],
+      [0.2, 0.7, 0.6],
+      [0.1, 0.2, 0.97],
+    ] as const
+    const amounts = [0.5, 0.7, 0.9]
+    const mixed = [0, 1, 2].map((channel) =>
+      vectors.reduce((sum, vector, index) => sum + vector[channel]! * amounts[index]!, 0))
+    const rgb = mixed.map((density) => Math.round(255 * Math.exp(-density)))
+    const pair = new Uint8ClampedArray([...rgb, 255])
+    const all = new Uint8ClampedArray([...rgb, 255])
+
+    unmixPixels(pair, vectors, 5)
+    unmixPixels(all, vectors, 7)
+
+    const expectedPair = [0, 1, 2].map((channel) => Math.round(255 * Math.exp(
+      -vectors[0][channel]! * amounts[0]! - vectors[2][channel]! * amounts[2]!,
+    )))
+    expect([...pair.slice(0, 3)].every((value, index) =>
+      Math.abs(value - expectedPair[index]!) < 3)).toBe(true)
+    expect([...all.slice(0, 3)].every((value, index) =>
+      Math.abs(value - rgb[index]!) < 3)).toBe(true)
+  })
+
+  it('lets the user choose three stains and toggle combinations or all stains', async () => {
+    const threeVectors = [
+      [0.8, 0.5, 0.2],
+      [0.2, 0.7, 0.6],
+      [0.1, 0.2, 0.97],
+    ] as const
+    let workerCreations = 0
+    const ctx = createMockPluginContext({
+      manifest: { id: manifest.id },
+      info: { slideKey: 'mock:three-stain-slide' },
+      answers: {
+        quickPick: (items) => items[0]?.value === 2 ? items[1]?.value : items[0]?.value,
+      },
+      workers: {
+        create: () => {
+          workerCreations++
+          return resultWorker(threeVectors)
+        },
+      },
+    })
+    await plugin.onload(ctx)
+    const session = await fireSessionOpen(ctx)
+    const toolbar = document.createElement('div')
+    const mountedToolbar = ctx.mock.mountSlot('pane.toolbar', toolbar, session)
+
+    expect(toolbarButton(toolbar, 'stain-count').textContent).toBe('2')
+    expect(toolbarButton(toolbar, 'stain-c').hidden).toBe(true)
+    toolbarButton(toolbar, 'stain-count').click()
+    await new Promise((resolve) => setTimeout(resolve, 0))
+    expect(toolbarButton(toolbar, 'stain-count').textContent).toBe('3')
+    expect(toolbarButton(toolbar, 'stain-c').hidden).toBe(false)
+
+    toolbarButton(toolbar, 'stain-a').click()
+    await new Promise((resolve) => setTimeout(resolve, 0))
+    expect(session.mock.tileFilters[0]?.params).toEqual({ vectors: threeVectors, selection: 1 })
+    expect(workerCreations).toBe(1)
+
+    toolbarButton(toolbar, 'stain-c').click()
+    await new Promise((resolve) => setTimeout(resolve, 0))
+    expect(session.mock.tileFilters[0]?.params).toEqual({ vectors: threeVectors, selection: 5 })
+    toolbarButton(toolbar, 'original-all').click()
+    await new Promise((resolve) => setTimeout(resolve, 0))
+    expect(session.mock.tileFilters.at(-1)?.params).toEqual({ vectors: threeVectors, selection: 7 })
+    expect(toolbarButton(toolbar, 'original-all').textContent).toBe('Original')
+    toolbarButton(toolbar, 'original-all').click()
+    expect(toolbarButton(toolbar, 'original-all').textContent).toBe('All')
+
+    mountedToolbar.dispose()
+    ctx.dispose()
+    expect(ctx.mock.errors).toEqual([])
+  })
+
+  it('shows only one two-stain channel at a time and releases controls on unload', async () => {
+    const storedVectors = [
+      [0.75, 0.6, 0.25],
+      [0.2, 0.55, 0.8],
+    ] as const
     let workerCreations = 0
     const ctx = createMockPluginContext({
       manifest: { id: manifest.id },
@@ -189,43 +313,46 @@ describe('IHC color unmixing', () => {
     })
     await plugin.onload(ctx)
     const session = await fireSessionOpen(ctx)
+    const toolbar = document.createElement('div')
+    const mountedToolbar = ctx.mock.mountSlot('pane.toolbar', toolbar, session)
 
     expect(ctx.mock.commands.map((command) => command.definition.name)).toEqual([
       'Estimate stain vectors',
       'Select stain view',
     ])
-    expect(ctx.mock.buttons.map((button) => button.definition.title)).toEqual([
-      'Show original',
-      'Show Stain A',
-      'Show Stain B',
-    ])
-    expect(ctx.mock.buttons.every((button) => button.slot === 'pane.toolbar')).toBe(true)
+    expect(ctx.mock.slots.map((slot) => slot.definition.id)).toEqual(['stain-controls'])
+    expect(toolbarButton(toolbar, 'stain-count').textContent).toBe('2')
+    expect(toolbarButton(toolbar, 'stain-c').hidden).toBe(true)
 
-    ctx.mock.clickButton('show-original', session)
-    expect(ctx.mock.buttons.find((button) => button.definition.id === 'show-original')
-      ?.definition.isActive?.(session)).toBe(true)
-    ctx.mock.clickButton('show-stain-a', session)
+    toolbarButton(toolbar, 'stain-a').click()
     await new Promise((resolve) => setTimeout(resolve, 0))
     expect(session.mock.tileFilters).toHaveLength(1)
-    expect(session.mock.tileFilters[0]?.params).toEqual({ vectors: storedVectors, mode: 'stainA' })
+    expect(session.mock.tileFilters[0]?.params).toEqual({ vectors: storedVectors, selection: 1 })
     expect(ctx.mock.storage.slideData(session.info.slideKey)['stain-vectors'])
-      .toEqual({ schemaVersion: 1, vectors: storedVectors })
+      .toEqual({ schemaVersion: 2, models: { 2: storedVectors } })
     expect(workerCreations).toBe(1)
-    expect(ctx.mock.buttons.find((button) => button.definition.id === 'show-stain-a')
-      ?.definition.isActive?.(session)).toBe(true)
-    ctx.mock.clickButton('show-stain-b', session)
+    expect(toolbarButton(toolbar, 'stain-a').getAttribute('aria-pressed')).toBe('true')
+    toolbarButton(toolbar, 'stain-b').click()
     await new Promise((resolve) => setTimeout(resolve, 0))
-    expect(session.mock.tileFilters[0]?.params).toEqual({ vectors: storedVectors, mode: 'stainB' })
+    expect(session.mock.tileFilters[0]?.params).toEqual({ vectors: storedVectors, selection: 2 })
     expect(workerCreations).toBe(1)
+    expect(toolbarButton(toolbar, 'stain-a').getAttribute('aria-pressed')).toBe('false')
+    expect(toolbarButton(toolbar, 'stain-b').getAttribute('aria-pressed')).toBe('true')
+    toolbarButton(toolbar, 'original-all').click()
+    expect(toolbarButton(toolbar, 'original-all').textContent).toBe('Original')
+    expect(toolbarButton(toolbar, 'original-all').getAttribute('aria-pressed')).toBe('true')
 
     await ctx.commands.execute(`${manifest.id}:select-view`)
     expect(ctx.mock.dialogs.filter((dialog) => dialog.kind === 'quickPick').map(
       (dialog) => dialog.items.map((item) => item.label),
-    )).toEqual([['Original', 'Stain A', 'Stain B']])
+    )).toEqual([
+      ['Original', 'Stain A', 'Stain B'],
+    ])
 
+    mountedToolbar.dispose()
     ctx.dispose()
     expect(ctx.mock.commands.every((command) => command.disposed)).toBe(true)
-    expect(ctx.mock.buttons.every((button) => button.disposed)).toBe(true)
+    expect(ctx.mock.slots.every((slot) => slot.disposed)).toBe(true)
     expect(ctx.mock.errors).toEqual([])
   })
 })

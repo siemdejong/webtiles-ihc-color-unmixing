@@ -4,10 +4,12 @@ import {
   foregroundMask,
   largestForegroundComponent,
   selectForegroundPatches,
+  type StainCount,
 } from './unmixing'
 
 interface EstimateRequest {
   port: MessagePort
+  stainCount: StainCount
 }
 
 interface WorkerScope {
@@ -87,7 +89,11 @@ self.onmessage = async ({ data }) => {
       offset += image.data.length
     }
 
-    const vectors = estimateStainVectors(sample.subarray(0, offset), foreground.subarray(0, offset / 4))
+    const vectors = estimateStainVectors(
+      sample.subarray(0, offset),
+      foreground.subarray(0, offset / 4),
+      data.stainCount,
+    )
     self.postMessage({ type: 'result', vectors })
   } catch (error) {
     self.postMessage({

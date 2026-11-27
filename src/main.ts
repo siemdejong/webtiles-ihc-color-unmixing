@@ -1,9 +1,14 @@
 import { definePlugin, type PluginContext, type SlideSessionApi } from '@webtiles-viewer/plugin-api'
-import { unmixPixels, type StainVectors } from './unmixing'
+import {
+  unmixPixels,
+  type StainCount,
+  type StainSelection,
+  type StainVectors,
+} from './unmixing'
 import EstimatorWorker from './estimate.worker?worker&inline'
 
-type Channel = 'stainA' | 'stainB'
-type ViewMode = Channel | 'original'
+type ViewMode = StainSelection | 'original'
+type StoredStainModels = Partial<Record<StainCount, StainVectors>>
 type EstimateWorkerReply =
   | { type: 'result'; vectors: StainVectors }
   | { type: 'error'; message: string }
@@ -12,6 +17,9 @@ interface SessionState {
   vectors?: StainVectors
   filter?: ReturnType<SlideSessionApi['registerTileFilter']>
   mode: ViewMode
+  stainCount: StainCount
+  operation: number
+  render?: () => void
 }
 
 const STAIN_VECTORS_KEY = 'stain-vectors'
@@ -20,7 +28,7 @@ const tileFilterWorkerSource = {
   code: `
     const unmixPixels = ${unmixPixels.toString()};
     self.onmessage = ({ data }) => {
-      unmixPixels(data.imageData.data, data.params.vectors, data.params.mode);
+      unmixPixels(data.imageData.data, data.params.vectors, data.params.selection);
       self.postMessage({ id: data.id, imageData: data.imageData }, [data.imageData.data.buffer]);
     };
   `,
@@ -32,7 +40,7 @@ export default definePlugin({
     const estimates = new Map<string, Promise<StainVectors>>()
 
     ctx.workspace.onSession((session, scope) => {
-      const state: SessionState = { mode: 'original' }
+      const state: SessionState = { mode: 'original', stainCount: 2, operation: 0 }
       states.set(session, state)
       scope.register(() => states.delete(session))
     })
@@ -45,7 +53,8 @@ export default definePlugin({
       run: async (session) => {
         if (!session) return
         const state = states.get(session)
-        if (state) await estimateStains(ctx, session, state, estimates)
+        if (!state) return
+        await estimateStains(ctx, session, state, estimates)
       },
     })
 
@@ -61,28 +70,92 @@ export default definePlugin({
       },
     })
 
-    const viewButtons: { mode: ViewMode; id: string; icon: string; title: string }[] = [
-      { mode: 'original', id: 'show-original', icon: 'image', title: 'Show original' },
-      { mode: 'stainA', id: 'show-stain-a', icon: 'circle-dot', title: 'Show Stain A' },
-      { mode: 'stainB', id: 'show-stain-b', icon: 'circle', title: 'Show Stain B' },
-    ]
-    for (const [index, button] of viewButtons.entries()) {
-      ctx.ui.addButton('pane.toolbar', {
-        ...button,
-        order: index,
-        onClick: (session) => {
-          if (!session) return
-          const state = states.get(session)
-          if (!state) return
-          if (button.mode === 'original') setView(session, state, button.mode)
-          else void estimateStains(ctx, session, state, estimates, button.mode)
-        },
-        isActive: (session) => {
-          const state = session ? states.get(session) : undefined
-          return state?.mode === button.mode
-        },
-      })
-    }
+    ctx.ui.addToSlot('pane.toolbar', {
+      id: 'stain-controls',
+      order: 0,
+      mount(el, host) {
+        const session = host.session
+        const state = session ? states.get(session) : undefined
+        if (!session || !state) return
+
+        const toolbar = el.ownerDocument.createElement('div')
+        toolbar.className = 'wt-ihc-color-unmixing-toolbar'
+        const originalAllButton = createToolbarButton(el, 'all', 'wt-ihc-color-unmixing-action')
+        const countButton = createToolbarButton(el, '2', 'wt-ihc-color-unmixing-action')
+        const stainButtons = [
+          createToolbarButton(el, 'A', 'wt-ihc-color-unmixing-stain'),
+          createToolbarButton(el, 'B', 'wt-ihc-color-unmixing-stain'),
+          createToolbarButton(el, 'C', 'wt-ihc-color-unmixing-stain'),
+        ]
+        originalAllButton.dataset.wtControl = 'original-all'
+        countButton.dataset.wtControl = 'stain-count'
+        countButton.setAttribute('aria-label', 'Toggle between two and three stains')
+        for (const [index, button] of stainButtons.entries()) {
+          button.dataset.wtControl = `stain-${'abc'[index]}`
+          button.setAttribute('aria-label', `Toggle Stain ${'ABC'[index]}`)
+          button.title = `Toggle Stain ${'ABC'[index]}`
+        }
+        toolbar.append(originalAllButton, countButton, ...stainButtons)
+        el.append(toolbar)
+
+        const render = () => {
+          const current = states.get(session)
+          if (!current) return
+          const selection = typeof current.mode === 'number' ? current.mode : 0
+          const allStains = (1 << current.stainCount) - 1
+          const showingOriginal = current.mode === 'original'
+          const showingAll = current.stainCount === 3 && selection === allStains
+          originalAllButton.textContent = current.stainCount === 2 || showingAll ? 'Original' : 'All'
+          originalAllButton.title = current.stainCount === 2 || showingAll
+            ? 'Show original'
+            : 'Show all active stains'
+          originalAllButton.setAttribute(
+            'aria-pressed',
+            String(current.stainCount === 2 ? showingOriginal : showingAll),
+          )
+          countButton.textContent = String(current.stainCount)
+          countButton.title = `Use ${current.stainCount} stains; click to switch to ${current.stainCount === 2 ? 3 : 2}`
+          countButton.setAttribute('aria-pressed', String(current.stainCount === 3))
+          stainButtons[2]!.hidden = current.stainCount === 2
+          for (let index = 0; index < stainButtons.length; index++) {
+            stainButtons[index]!.setAttribute('aria-pressed', String(Boolean(selection & (1 << index))))
+          }
+        }
+
+        state.render = render
+        render()
+        host.scope.register(() => {
+          if (state.render === render) state.render = undefined
+          toolbar.remove()
+        })
+
+        host.scope.registerDomEvent(originalAllButton, 'click', () => {
+          const selection = typeof state.mode === 'number' ? state.mode : 0
+          const allStains = (1 << state.stainCount) - 1
+          if (state.stainCount === 2 || selection === allStains) {
+            state.operation++
+            setView(session, state, 'original')
+          } else {
+            void updateSelection(ctx, session, state, estimates, allStains as StainSelection, false)
+          }
+        })
+        host.scope.registerDomEvent(countButton, 'click', () => {
+          void toggleStainCount(ctx, session, state, estimates)
+        })
+        for (const [index, button] of stainButtons.entries()) {
+          host.scope.registerDomEvent(button, 'click', () => {
+            void updateSelection(
+              ctx,
+              session,
+              state,
+              estimates,
+              (1 << index) as StainSelection,
+              state.stainCount === 3,
+            )
+          })
+        }
+      },
+    })
   },
 })
 
@@ -91,17 +164,18 @@ async function estimateStains(
   session: SlideSessionApi,
   state: SessionState,
   estimates: Map<string, Promise<StainVectors>>,
-  mode?: ViewMode,
 ): Promise<void> {
+  const operation = ++state.operation
   try {
-    state.vectors = await getOrEstimateVectors(ctx, session, state, estimates)
-    if (mode) setView(session, state, mode)
-    else {
-      ctx.ui.notify('Stain vectors ready.')
-      await chooseView(ctx, session, state)
-    }
+    const stainCount = state.stainCount
+    if (operation !== state.operation) return
+    const vectors = await getOrEstimateVectors(ctx, session, state, estimates, stainCount)
+    if (operation !== state.operation) return
+    state.vectors = vectors
+    ctx.ui.notify('Stain vectors ready.')
+    await chooseView(ctx, session, state)
   } catch (error) {
-    if (session.scope.signal.aborted) return
+    if (session.scope.signal.aborted || operation !== state.operation) return
     const message = error instanceof Error ? error.message : String(error)
     ctx.log.error('Could not estimate IHC stain vectors', error)
     ctx.ui.notify(`Could not estimate stain vectors: ${message}`)
@@ -113,56 +187,75 @@ async function getOrEstimateVectors(
   session: SlideSessionApi,
   state: SessionState,
   estimates: Map<string, Promise<StainVectors>>,
+  stainCount: StainCount,
 ): Promise<StainVectors> {
-  if (state.vectors) return state.vectors
+  if (state.vectors?.length === stainCount) return state.vectors
 
   const slideKey = session.info.slideKey
-  let estimate = estimates.get(slideKey)
+  const estimateKey = `${slideKey}:${stainCount}`
+  let estimate = estimates.get(estimateKey)
   if (!estimate) {
     const storage = ctx.storage.slide(slideKey)
     estimate = (async () => {
       const stored = parseStoredVectors(await storage.get<unknown>(STAIN_VECTORS_KEY))
-      if (stored) return stored
+      if (stored[stainCount]) return stored[stainCount]!
 
       ctx.ui.notify('Sampling low-resolution slide pixels to estimate stain vectors…')
-      const vectors = await estimateForSession(ctx, session)
+      const vectors = await estimateForSession(ctx, session, stainCount)
       try {
-        await storage.set(STAIN_VECTORS_KEY, { schemaVersion: 1, vectors }, { tag: session.id })
+        const models = { ...stored, [stainCount]: vectors }
+        await storage.set(STAIN_VECTORS_KEY, { schemaVersion: 2, models }, { tag: session.id })
       } catch (error) {
         ctx.log.error('Could not store IHC stain vectors', error)
         ctx.ui.notify('Stain vectors were estimated but could not be saved for this slide.')
       }
       return vectors
     })()
-    estimates.set(slideKey, estimate)
+    estimates.set(estimateKey, estimate)
     void estimate.then(
       () => {
-        if (estimates.get(slideKey) === estimate) estimates.delete(slideKey)
+        if (estimates.get(estimateKey) === estimate) estimates.delete(estimateKey)
       },
       () => {
-        if (estimates.get(slideKey) === estimate) estimates.delete(slideKey)
+        if (estimates.get(estimateKey) === estimate) estimates.delete(estimateKey)
       },
     )
   }
 
   const vectors = await estimate
-  state.vectors = vectors
   return vectors
 }
 
-function parseStoredVectors(value: unknown): StainVectors | undefined {
-  if (typeof value !== 'object' || value === null || !('schemaVersion' in value)
-    || value.schemaVersion !== 1 || !('vectors' in value)) return undefined
-  const vectors = value.vectors
-  if (typeof vectors !== 'object' || vectors === null
-    || !('stainA' in vectors) || !('stainB' in vectors)) return undefined
-
-  const stainA = parseStainVector(vectors.stainA)
-  const stainB = parseStainVector(vectors.stainB)
-  return stainA && stainB ? { stainA, stainB } : undefined
+function parseStoredVectors(value: unknown): StoredStainModels {
+  if (typeof value !== 'object' || value === null || !('schemaVersion' in value)) return {}
+  if (value.schemaVersion === 1 && 'vectors' in value) {
+    const vectors = value.vectors
+    if (typeof vectors !== 'object' || vectors === null
+      || !('stainA' in vectors) || !('stainB' in vectors)) return {}
+    const stainA = parseStainVector(vectors.stainA)
+    const stainB = parseStainVector(vectors.stainB)
+    return stainA && stainB ? { 2: [stainA, stainB] } : {}
+  }
+  if (value.schemaVersion !== 2 || !('models' in value)
+    || typeof value.models !== 'object' || value.models === null) return {}
+  const models = value.models
+  const twoStains = '2' in models ? parseStainVectors(models['2'], 2) : undefined
+  const threeStains = '3' in models ? parseStainVectors(models['3'], 3) : undefined
+  return {
+    ...(twoStains ? { 2: twoStains } : {}),
+    ...(threeStains ? { 3: threeStains } : {}),
+  }
 }
 
-function parseStainVector(value: unknown): StainVectors['stainA'] | undefined {
+function parseStainVectors(value: unknown, stainCount: StainCount): StainVectors | undefined {
+  if (!Array.isArray(value) || value.length !== stainCount) return undefined
+  const vectors = value.map(parseStainVector)
+  if (vectors.some((vector) => !vector)) return undefined
+  if (stainCount === 2) return [vectors[0]!, vectors[1]!]
+  return [vectors[0]!, vectors[1]!, vectors[2]!]
+}
+
+function parseStainVector(value: unknown): [number, number, number] | undefined {
   if (!Array.isArray(value) || value.length !== 3
     || !value.every((component) => typeof component === 'number' && Number.isFinite(component))) {
     return undefined
@@ -170,33 +263,120 @@ function parseStainVector(value: unknown): StainVectors['stainA'] | undefined {
   return [value[0], value[1], value[2]]
 }
 
+function createToolbarButton(document: HTMLElement, label: string, className: string): HTMLButtonElement {
+  const button = document.ownerDocument.createElement('button')
+  button.type = 'button'
+  button.className = className
+  button.textContent = label
+  return button
+}
+
 async function chooseView(
   ctx: PluginContext,
   session: SlideSessionApi,
   state: SessionState,
 ): Promise<void> {
+  const operation = ++state.operation
+  const channelCount = state.vectors?.length ?? 0
+  const selections: { label: string; description: string; value: StainSelection }[] = []
+  for (let selection = 1; selection < 1 << channelCount; selection++) {
+    if (channelCount === 2 && selection === 3) continue
+    selections.push({
+      label: stainSelectionLabel(selection),
+      description: `Show ${stainSelectionLabel(selection).toLowerCase()}.`,
+      value: selection as StainSelection,
+    })
+  }
   const mode = await ctx.ui.quickPick<ViewMode>(
     [
       { label: 'Original', description: 'Show the unmodified slide.', value: 'original' },
-      { label: 'Stain A', description: 'Show the first estimated stain channel.', value: 'stainA' },
-      { label: 'Stain B', description: 'Show the second estimated stain channel.', value: 'stainB' },
+      ...selections,
     ],
     { placeholder: 'Choose a slide view' },
   )
-  if (!mode) return
-  if (mode !== 'original' && !state.vectors) {
-    ctx.ui.notify('Click Show Stain A or Show Stain B to estimate vectors automatically.')
-    return
-  }
+  if (!mode || operation !== state.operation) return
   setView(session, state, mode)
 }
 
-async function estimateForSession(ctx: PluginContext, session: SlideSessionApi): Promise<StainVectors> {
+function stainSelectionLabel(selection: number): string {
+  const names = ['A', 'B', 'C']
+  const selected = names.filter((_, index) => selection & (1 << index))
+  if (selected.length === 3) return 'All stains'
+  return `Stain${selected.length === 1 ? '' : 's'} ${selected.join(' + ')}`
+}
+
+async function updateSelection(
+  ctx: PluginContext,
+  session: SlideSessionApi,
+  state: SessionState,
+  estimates: Map<string, Promise<StainVectors>>,
+  selection: StainSelection,
+  toggle: boolean,
+): Promise<void> {
+  const operation = ++state.operation
+  const current = typeof state.mode === 'number' ? state.mode : 0
+  const next = toggle && state.stainCount === 3 ? current ^ selection : selection
+  if (next === 0) {
+    setView(session, state, 'original')
+    return
+  }
+
+  try {
+    const vectors = await getOrEstimateVectors(ctx, session, state, estimates, state.stainCount)
+    if (operation !== state.operation) return
+    state.vectors = vectors
+    if (next >= 1 << vectors.length) {
+      throw new Error('The selected stains were not estimated.')
+    }
+    setView(session, state, next as StainSelection)
+  } catch (error) {
+    if (session.scope.signal.aborted || operation !== state.operation) return
+    const message = error instanceof Error ? error.message : String(error)
+    ctx.log.error('Could not estimate IHC stain vectors', error)
+    ctx.ui.notify(`Could not estimate stain vectors: ${message}`)
+  }
+}
+
+async function toggleStainCount(
+  ctx: PluginContext,
+  session: SlideSessionApi,
+  state: SessionState,
+  estimates: Map<string, Promise<StainVectors>>,
+): Promise<void> {
+  const stainCount: StainCount = state.stainCount === 2 ? 3 : 2
+  const operation = ++state.operation
+  try {
+    const vectors = await getOrEstimateVectors(ctx, session, state, estimates, stainCount)
+    if (operation !== state.operation) return
+    state.stainCount = stainCount
+    state.vectors = vectors
+    const selection = typeof state.mode === 'number' ? state.mode : 0
+    let compatibleSelection = selection
+    if (stainCount === 2) {
+      if (selection & 1) compatibleSelection = 1
+      else if (selection & 2) compatibleSelection = 2
+      else compatibleSelection = 0
+    }
+    if (compatibleSelection === 0) setView(session, state, 'original')
+    else setView(session, state, compatibleSelection as StainSelection)
+  } catch (error) {
+    if (session.scope.signal.aborted || operation !== state.operation) return
+    const message = error instanceof Error ? error.message : String(error)
+    ctx.log.error('Could not estimate IHC stain vectors', error)
+    ctx.ui.notify(`Could not estimate stain vectors: ${message}`)
+  }
+}
+
+async function estimateForSession(
+  ctx: PluginContext,
+  session: SlideSessionApi,
+  stainCount: StainCount,
+): Promise<StainVectors> {
   const job = session.scope.createChild()
   try {
     const worker = ctx.workers.create(EstimatorWorker, { name: 'ihc-stain-estimator', scope: job })
     const port = session.slide.createPixelPort({ scope: job })
-    const replyPromise = waitForEstimate(worker, port, session.scope.signal)
+    const replyPromise = waitForEstimate(worker, port, session.scope.signal, stainCount)
     const reply = await replyPromise
     if (reply.type !== 'result') throw new Error('The stain estimator returned an invalid response.')
     return reply.vectors
@@ -209,6 +389,7 @@ function waitForEstimate(
   worker: Worker,
   port: MessagePort,
   signal: AbortSignal,
+  stainCount: StainCount,
 ): Promise<EstimateWorkerReply> {
   return new Promise((resolve, reject) => {
     const cleanup = () => {
@@ -243,7 +424,7 @@ function waitForEstimate(
     worker.addEventListener('error', onError)
     signal.addEventListener('abort', onAbort, { once: true })
     try {
-      worker.postMessage({ port }, [port])
+      worker.postMessage({ port, stainCount }, [port])
     } catch (error) {
       cleanup()
       reject(error)
@@ -256,11 +437,17 @@ function setView(session: SlideSessionApi, state: SessionState, mode: ViewMode):
     state.filter?.dispose()
     state.filter = undefined
     state.mode = mode
+    state.render?.()
     return
   }
   if (!state.vectors) throw new Error('Stain vectors must be estimated before applying a channel.')
 
-  const params = { vectors: state.vectors, mode }
+  if (state.stainCount === 2 && mode === 3) {
+    throw new Error('Two-stain mode shows one unmixed stain at a time.')
+  }
+  if (mode >= 1 << state.vectors.length) throw new Error('The selected stains were not estimated.')
+
+  const params = { vectors: state.vectors, selection: mode }
   if (state.filter) {
     state.filter.setParams(params)
   } else {
@@ -274,4 +461,5 @@ function setView(session: SlideSessionApi, state: SessionState, mode: ViewMode):
     session.scope.register(filter)
   }
   state.mode = mode
+  state.render?.()
 }
