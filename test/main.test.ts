@@ -3,7 +3,13 @@ import { describe, expect, it } from 'vitest'
 import { createMockPluginContext, fireSessionOpen } from '@webtiles-viewer/plugin-api/testing'
 import manifest from '../manifest.json'
 import plugin from '../src/main'
-import { estimateStainVectors, unmixPixels } from '../src/unmixing'
+import {
+  estimateStainVectors,
+  foregroundMask,
+  largestForegroundComponent,
+  selectForegroundPatches,
+  unmixPixels,
+} from '../src/unmixing'
 
 function stainedPixels(): Uint8ClampedArray {
   const rgba: number[] = []
@@ -44,6 +50,76 @@ describe('IHC color unmixing', () => {
       singleStain.set([80, 100, 180, 255], offset)
     }
     expect(() => estimateStainVectors(singleStain)).toThrow(/two distinguishable stain colors/)
+  })
+
+  it('finds tissue foreground while excluding the white slide background', () => {
+    const width = 128
+    const height = 128
+    const image = new Uint8ClampedArray(width * height * 4)
+    for (let offset = 0; offset < image.length; offset += 4) image.set([255, 255, 255, 255], offset)
+    for (let y = 14; y < 114; y++) {
+      for (let x = 14; x < 114; x++) {
+        const offset = (y * width + x) * 4
+        image.set([120, 70, 150, 255], offset)
+      }
+    }
+
+    const mask = foregroundMask(image, width, height)
+
+    expect(mask[64 * width + 64]).toBe(1)
+    expect(mask[4 * width + 4]).toBe(0)
+    expect(mask.reduce((sum, pixel) => sum + pixel, 0)).toBeGreaterThan(8_000)
+  })
+
+  it('estimates vectors from foreground pixels only', () => {
+    const foreground = stainedPixels()
+    const contaminated = new Uint8ClampedArray([...foreground, ...foreground])
+    const mask = new Uint8Array(contaminated.length / 4)
+    mask.fill(1, 0, foreground.length / 4)
+
+    const expected = estimateStainVectors(foreground)
+    const actual = estimateStainVectors(contaminated, mask)
+
+    expect(actual).toEqual(expected)
+  })
+
+  it('selects patches only from cells with slide-wide foreground', () => {
+    const width = 64
+    const height = 64
+    const mask = new Uint8Array(width * height)
+    for (let y = 4; y < 12; y++) {
+      for (let x = 36; x < 44; x++) mask[y * width + x] = 1
+    }
+
+    const patches = selectForegroundPatches(mask, width, height, 8, 8, 4)
+
+    expect(patches).toHaveLength(1)
+    const patch = patches[0]!
+    let hasForeground = false
+    for (let y = patch.y; y < patch.y + 8; y++) {
+      for (let x = patch.x; x < patch.x + 8; x++) {
+        if (mask[y * width + x] === 1) hasForeground = true
+      }
+    }
+    expect(hasForeground).toBe(true)
+  })
+
+  it('keeps only the largest connected foreground component for sampling', () => {
+    const width = 32
+    const height = 32
+    const mask = new Uint8Array(width * height)
+    for (let y = 2; y < 12; y++) {
+      for (let x = 2; x < 12; x++) mask[y * width + x] = 1
+    }
+    for (let y = 20; y < 24; y++) {
+      for (let x = 20; x < 24; x++) mask[y * width + x] = 1
+    }
+
+    const largest = largestForegroundComponent(mask, width, height)
+
+    expect(largest.reduce((sum, pixel) => sum + pixel, 0)).toBe(100)
+    expect(largest[5 * width + 5]).toBe(1)
+    expect(largest[21 * width + 21]).toBe(0)
   })
 
   it('reconstructs one stain while preserving transparent pixels', () => {

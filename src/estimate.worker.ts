@@ -1,5 +1,10 @@
 import { connectPixelPort, type PixelClient } from '@webtiles-viewer/plugin-api'
-import { estimateStainVectors } from './unmixing'
+import {
+  estimateStainVectors,
+  foregroundMask,
+  largestForegroundComponent,
+  selectForegroundPatches,
+} from './unmixing'
 
 interface EstimateRequest {
   port: MessagePort
@@ -30,41 +35,59 @@ self.onmessage = async ({ data }) => {
     )
     const width = Math.min(level.width, side)
     const height = Math.min(level.height, side)
-    const positions = (length: number, patch: number) => {
-      const extent = Math.max(0, length - patch)
-      return Array.from({ length: PATCH_GRID }, (_, index) =>
-        Math.round((extent * index) / (PATCH_GRID - 1)),
-      ).filter((position, index, all) => all.indexOf(position) === index)
+    const slideForeground = largestForegroundComponent(
+      foregroundMask(
+        await readWholeLevel(pixels, levelIndex, level.width, level.height),
+        level.width,
+        level.height,
+      ),
+      level.width,
+      level.height,
+    )
+    const foregroundPatches = selectForegroundPatches(
+      slideForeground,
+      level.width,
+      level.height,
+      width,
+      height,
+      PATCH_GRID,
+    )
+    if (foregroundPatches.length === 0) {
+      throw new Error('No tissue foreground was found on the slide.')
     }
-    const columns = positions(level.width, width)
-    const rows = positions(level.height, height)
+
     const sample = new Uint8Array(MAX_SAMPLE_PIXELS * 4)
+    const foreground = new Uint8Array(MAX_SAMPLE_PIXELS)
     let offset = 0
 
-    for (const row of rows) {
-      for (const column of columns) {
-        const downsample = level.downsample
-        const x = Math.max(0, Math.min(
-          pixels.info.width - Math.ceil(width * downsample),
-          Math.round(column * downsample),
-        ))
-        const y = Math.max(0, Math.min(
-          pixels.info.height - Math.ceil(height * downsample),
-          Math.round(row * downsample),
-        ))
-        const image = await pixels.readRegion({
-          x,
-          y,
-          level: levelIndex,
-          width,
-          height,
-        })
-        sample.set(image.data, offset)
-        offset += image.data.length
+    for (const patch of foregroundPatches) {
+      const x = Math.max(0, Math.min(
+        pixels.info.width - Math.ceil(width * level.downsample),
+        Math.round(patch.x * level.downsample),
+      ))
+      const y = Math.max(0, Math.min(
+        pixels.info.height - Math.ceil(height * level.downsample),
+        Math.round(patch.y * level.downsample),
+      ))
+      const image = await pixels.readRegion({
+        x,
+        y,
+        level: levelIndex,
+        width,
+        height,
+      })
+      sample.set(image.data, offset)
+      for (let patchY = 0; patchY < height; patchY++) {
+        const slideStart = (patch.y + patchY) * level.width + patch.x
+        foreground.set(
+          slideForeground.subarray(slideStart, slideStart + width),
+          offset / 4 + patchY * width,
+        )
       }
+      offset += image.data.length
     }
 
-    const vectors = estimateStainVectors(sample.subarray(0, offset))
+    const vectors = estimateStainVectors(sample.subarray(0, offset), foreground.subarray(0, offset / 4))
     self.postMessage({ type: 'result', vectors })
   } catch (error) {
     self.postMessage({
@@ -74,4 +97,48 @@ self.onmessage = async ({ data }) => {
   } finally {
     pixels?.close()
   }
+}
+
+async function readWholeLevel(
+  pixels: PixelClient,
+  levelIndex: number,
+  width: number,
+  height: number,
+): Promise<Uint8Array> {
+  const image = new Uint8Array(width * height * 4)
+  const maxChunkWidth = Math.max(1, Math.floor(Math.sqrt(pixels.limits.maxRegionPixels)))
+  const chunkWidth = Math.min(width, maxChunkWidth)
+  const chunkHeight = Math.min(
+    height,
+    Math.max(1, Math.floor(pixels.limits.maxRegionPixels / chunkWidth)),
+  )
+  const level = pixels.info.levels[levelIndex]!
+
+  for (let y = 0; y < height; y += chunkHeight) {
+    const regionHeight = Math.min(chunkHeight, height - y)
+    for (let x = 0; x < width; x += chunkWidth) {
+      const regionWidth = Math.min(chunkWidth, width - x)
+      const originX = Math.max(0, Math.min(
+        pixels.info.width - Math.ceil(regionWidth * level.downsample),
+        Math.round(x * level.downsample),
+      ))
+      const originY = Math.max(0, Math.min(
+        pixels.info.height - Math.ceil(regionHeight * level.downsample),
+        Math.round(y * level.downsample),
+      ))
+      const region = await pixels.readRegion({
+        x: originX,
+        y: originY,
+        level: levelIndex,
+        width: regionWidth,
+        height: regionHeight,
+      })
+      for (let row = 0; row < regionHeight; row++) {
+        const sourceStart = row * regionWidth * 4
+        const targetStart = ((y + row) * width + x) * 4
+        image.set(region.data.subarray(sourceStart, sourceStart + regionWidth * 4), targetStart)
+      }
+    }
+  }
+  return image
 }

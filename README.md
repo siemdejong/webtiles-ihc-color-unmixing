@@ -8,8 +8,10 @@ It follows the HSD-space clustering approach described by Geijs et al. in
 
 1. Load the plugin in WebTiles developer mode (see [AGENTS.md](AGENTS.md)).
 2. Open a slide with two distinguishable stains.
-3. Run **Estimate stain vectors**. The plugin samples the slide's coarsest pyramid level, estimates both stain
-   directions, then offers **Original**, **Stain A**, and **Stain B** to choose the displayed image.
+3. Run **Estimate stain vectors**. The plugin builds a slide-wide foreground mask at the coarsest pyramid level
+   using Canny edges and morphological filtering, keeps its largest connected component, then selects distributed
+   sampling patches only from that region. It estimates both stain directions from masked pixels and offers
+   **Original**, **Stain A**, and **Stain B** to choose the displayed image.
 4. Run **Select stain view** at any time to choose among those three images again.
 
 The method assumes two stains are present and distinguishable in the sampled regions. A and B are neutral labels
@@ -18,10 +20,13 @@ does not contain two distinguishable colors, the plugin reports that and leaves 
 
 ## Performance and privacy
 
-Estimation reads at most sixteen distributed 128 × 128 patches from the coarsest available pyramid level (at most
-262,144 pixels total); reads are sequential and respect the slide backend's per-read limit. HSD chromaticity
-clustering runs in a worker. Applying the unmixing processes only the viewer's tiles, in the host-managed worker pool,
-and does not decode or retain the full-resolution slide. No pixels leave the browser.
+Foreground extraction reads the entire coarsest pyramid level in bounded regions, respecting the slide backend's
+per-read limit. Patch-based stain estimation then reads at most sixteen 128 × 128 foreground patches (at most
+262,144 pixels total). Foreground extraction follows the Canny and morphology steps in
+[background_filter.py](https://github.com/icgi/automatic-tumour-segmentation-in-WSIs/blob/b639df931cea85bbcccbef3924af4a492bb5c0d3/common/background_filter.py#L80).
+Both foreground extraction and HSD chromaticity clustering run in a worker. The foreground mask is only used to
+estimate stain vectors: applying the unmixing processes all viewer tiles, so the complete slide remains visible.
+The plugin does not decode or retain the full-resolution slide. No pixels leave the browser.
 
 ## Development
 
