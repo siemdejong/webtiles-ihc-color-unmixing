@@ -43,22 +43,7 @@ export default definePlugin({
       run: async (session) => {
         if (!session) return
         const state = states.get(session)
-        if (!state || state.estimating) return
-
-        state.estimating = true
-        ctx.ui.notify('Sampling low-resolution slide pixels to estimate stain vectors…')
-        try {
-          state.vectors = await estimateForSession(ctx, session)
-          ctx.ui.notify('Stain vectors estimated.')
-          await chooseView(ctx, session, state)
-        } catch (error) {
-          if (session.scope.signal.aborted) return
-          const message = error instanceof Error ? error.message : String(error)
-          ctx.log.error('Could not estimate IHC stain vectors', error)
-          ctx.ui.notify(`Could not estimate stain vectors: ${message}`)
-        } finally {
-          state.estimating = false
-        }
+        if (state) await estimateStains(ctx, session, state)
       },
     })
 
@@ -73,8 +58,77 @@ export default definePlugin({
         if (state) await chooseView(ctx, session, state)
       },
     })
+
+    ctx.ui.addButton('pane.toolbar', {
+      id: 'estimate-stains',
+      order: 0,
+      icon: 'scan-search',
+      title: 'Estimate stain vectors',
+      onClick: (session) => {
+        if (!session) return
+        const state = states.get(session)
+        if (state) void estimateStains(ctx, session, state)
+      },
+    })
+
+    const viewButtons: { mode: ViewMode; id: string; icon: string; title: string }[] = [
+      { mode: 'original', id: 'show-original', icon: 'image', title: 'Show original' },
+      { mode: 'stainA', id: 'show-stain-a', icon: 'circle-dot', title: 'Show Stain A' },
+      { mode: 'stainB', id: 'show-stain-b', icon: 'circle', title: 'Show Stain B' },
+    ]
+    for (const [index, button] of viewButtons.entries()) {
+      ctx.ui.addButton('pane.toolbar', {
+        ...button,
+        order: index + 1,
+        onClick: (session) => {
+          if (!session) return
+          const state = states.get(session)
+          if (state) setViewFromButton(ctx, session, state, button.mode)
+        },
+        isActive: (session) => {
+          const state = session ? states.get(session) : undefined
+          return state?.mode === button.mode
+        },
+      })
+    }
   },
 })
+
+async function estimateStains(
+  ctx: PluginContext,
+  session: SlideSessionApi,
+  state: SessionState,
+): Promise<void> {
+  if (state.estimating) return
+
+  state.estimating = true
+  ctx.ui.notify('Sampling low-resolution slide pixels to estimate stain vectors…')
+  try {
+    state.vectors = await estimateForSession(ctx, session)
+    ctx.ui.notify('Stain vectors estimated.')
+    await chooseView(ctx, session, state)
+  } catch (error) {
+    if (session.scope.signal.aborted) return
+    const message = error instanceof Error ? error.message : String(error)
+    ctx.log.error('Could not estimate IHC stain vectors', error)
+    ctx.ui.notify(`Could not estimate stain vectors: ${message}`)
+  } finally {
+    state.estimating = false
+  }
+}
+
+function setViewFromButton(
+  ctx: PluginContext,
+  session: SlideSessionApi,
+  state: SessionState,
+  mode: ViewMode,
+): void {
+  if (mode !== 'original' && !state.vectors) {
+    ctx.ui.notify('Estimate stain vectors before selecting an unmixed stain channel.')
+    return
+  }
+  setView(session, state, mode)
+}
 
 async function chooseView(
   ctx: PluginContext,

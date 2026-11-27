@@ -8,11 +8,14 @@ It follows the HSD-space clustering approach described by Geijs et al. in
 
 1. Load the plugin in WebTiles developer mode (see [AGENTS.md](AGENTS.md)).
 2. Open a slide with two distinguishable stains.
-3. Run **Estimate stain vectors**. The plugin builds a slide-wide foreground mask at the coarsest pyramid level
+3. Click **Estimate stain vectors** in the pane toolbar (or run the command). The plugin builds a slide-wide
+   foreground mask at the coarsest pyramid level
    using Canny edges and morphological filtering, keeps its largest connected component, then selects distributed
    sampling patches only from that region. It estimates both stain directions from masked pixels and offers
    **Original**, **Stain A**, and **Stain B** to choose the displayed image.
-4. Run **Select stain view** at any time to choose among those three images again.
+4. Use the pane-toolbar **Show original**, **Show Stain A**, and **Show Stain B** buttons to switch views directly.
+   You can also run **Select stain view** to choose from a list. Estimate the vectors before selecting either stain
+   channel.
 
 The method assumes two stains are present and distinguishable in the sampled regions. A and B are neutral labels
 assigned consistently from their HSD chromaticities; they do not identify a particular stain chemistry. If the sample

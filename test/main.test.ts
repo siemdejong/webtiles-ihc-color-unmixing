@@ -148,18 +148,32 @@ describe('IHC color unmixing', () => {
     }
   })
 
-  it('offers original and both stain views, and releases commands on unload', async () => {
+  it('offers toolbar buttons for the stain views and releases them on unload', async () => {
     const ctx = createMockPluginContext({
       manifest: { id: manifest.id },
       answers: { quickPick: (items) => items[0]?.value },
     })
     await plugin.onload(ctx)
-    await fireSessionOpen(ctx)
+    const session = await fireSessionOpen(ctx)
 
     expect(ctx.mock.commands.map((command) => command.definition.name)).toEqual([
       'Estimate stain vectors',
       'Select stain view',
     ])
+    expect(ctx.mock.buttons.map((button) => button.definition.title)).toEqual([
+      'Estimate stain vectors',
+      'Show original',
+      'Show Stain A',
+      'Show Stain B',
+    ])
+    expect(ctx.mock.buttons.every((button) => button.slot === 'pane.toolbar')).toBe(true)
+
+    ctx.mock.clickButton('show-original', session)
+    expect(ctx.mock.buttons.find((button) => button.definition.id === 'show-original')
+      ?.definition.isActive?.(session)).toBe(true)
+    ctx.mock.clickButton('show-stain-a', session)
+    expect(ctx.mock.notifications.at(-1)?.message).toContain('Estimate stain vectors')
+
     await ctx.commands.execute(`${manifest.id}:select-view`)
     expect(ctx.mock.dialogs.filter((dialog) => dialog.kind === 'quickPick').map(
       (dialog) => dialog.items.map((item) => item.label),
@@ -167,6 +181,7 @@ describe('IHC color unmixing', () => {
 
     ctx.dispose()
     expect(ctx.mock.commands.every((command) => command.disposed)).toBe(true)
+    expect(ctx.mock.buttons.every((button) => button.disposed)).toBe(true)
     expect(ctx.mock.errors).toEqual([])
   })
 })
