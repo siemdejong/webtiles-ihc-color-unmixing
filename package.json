@@ -1,8 +1,8 @@
 {
-  "name": "webtiles-sample-plugin",
+  "name": "webtiles-ihc-color-unmixing",
   "version": "0.1.0",
   "private": true,
-  "description": "Template for WebTiles plugins.",
+  "description": "A Webtiles plugin for color unmixing of IHC images, following Geijs et al. 2018.",
   "license": "MIT",
   "type": "module",
   "engines": {
