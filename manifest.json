@@ -1,15 +1,13 @@
 {
   "$schema": "./node_modules/@webtiles-viewer/plugin-api/manifest.schema.json",
   "id": "ihc-color-unmixing",
-  "name": "WebtilesIHC Color Unmixing Plugin",
+  "name": "IHC Color Unmixing",
   "version": "0.1.0",
   "apiVersion": "^0.1.0",
   "minAppVersion": "0.2.1",
-  "description": "A Webtiles plugin for color unmixing of IHC images, following Geijs et al. 2018.",
+  "description": "Estimate two stain vectors and select the original or either unmixed whole-slide channel.",
   "author": "Siem de Jong",
   "authorUrl": "https://github.com/siemdejong",
   "repository": "siemdejong/webtiles-ihc-color-unmixing",
-  "permissions": [
-    "storage"
-  ]
+  "permissions": ["slide-pixels"]
 }

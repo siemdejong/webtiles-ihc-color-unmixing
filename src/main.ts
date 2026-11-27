@@ -1,63 +1,183 @@
-import { definePlugin, type SlideSessionApi } from '@webtiles-viewer/plugin-api'
+import { definePlugin, type PluginContext, type SlideSessionApi } from '@webtiles-viewer/plugin-api'
+import { unmixPixels, type StainVectors } from './unmixing'
+import EstimatorWorker from './estimate.worker?worker&inline'
 
-/** What this plugin stores per slide, under `ctx.storage.slide(slideKey)`. */
-interface SlideNotes {
-  opened: number
+type Channel = 'stainA' | 'stainB'
+type ViewMode = Channel | 'original'
+type EstimateWorkerReply =
+  | { type: 'result'; vectors: StainVectors }
+  | { type: 'error'; message: string }
+
+interface SessionState {
+  vectors?: StainVectors
+  filter?: ReturnType<SlideSessionApi['registerTileFilter']>
+  mode: ViewMode
+  estimating: boolean
 }
 
-/**
- * The sample plugin: a zoom readout in the status bar, and a command (with a hotkey) that says how big the active
- * slide is and how often it was opened. Replace it with your own; keep the shape.
- *
- * Everything registered through `ctx` (and every `scope`) is undone when the plugin unloads, so a plugin can be
- * turned off and on again without a page reload. `onunload` is only for what you created outside `ctx`.
- */
+const tileFilterWorkerSource = {
+  code: `
+    const unmixPixels = ${unmixPixels.toString()};
+    self.onmessage = ({ data }) => {
+      unmixPixels(data.imageData.data, data.params.vectors, data.params.mode);
+      self.postMessage({ id: data.id, imageData: data.imageData }, [data.imageData.data.buffer]);
+    };
+  `,
+}
+
 export default definePlugin({
   onload(ctx) {
-    // Per pane: count the openings of each slide. `slideKey` is stable across sessions, file names and devices.
-    ctx.workspace.onSession(async (session) => {
-      const store = ctx.storage.slide(session.info.slideKey)
-      const notes = (await store.get<SlideNotes>('notes')) ?? { opened: 0 }
-      await store.set('notes', { opened: notes.opened + 1 })
+    const states = new WeakMap<SlideSessionApi, SessionState>()
+
+    ctx.workspace.onSession((session, scope) => {
+      const state: SessionState = { mode: 'original', estimating: false }
+      states.set(session, state)
+      scope.register(() => states.delete(session))
     })
 
     ctx.commands.register({
-      id: 'describe-slide',
-      name: 'Describe the active slide',
-      hotkeys: ['Mod+Alt+I'],
-      // A pane command gets the active session and is disabled while no slide is open.
+      id: 'estimate-stains',
+      name: 'Estimate stain vectors',
       scope: 'pane',
+      isEnabled: (session) => session !== undefined,
       run: async (session) => {
         if (!session) return
-        const notes = await ctx.storage.slide(session.info.slideKey).get<SlideNotes>('notes')
-        ctx.ui.notify(describe(session, notes?.opened ?? 0))
+        const state = states.get(session)
+        if (!state || state.estimating) return
+
+        state.estimating = true
+        ctx.ui.notify('Sampling low-resolution slide pixels to estimate stain vectors…')
+        try {
+          state.vectors = await estimateForSession(ctx, session)
+          ctx.ui.notify('Stain vectors estimated.')
+          await chooseView(ctx, session, state)
+        } catch (error) {
+          if (session.scope.signal.aborted) return
+          const message = error instanceof Error ? error.message : String(error)
+          ctx.log.error('Could not estimate IHC stain vectors', error)
+          ctx.ui.notify(`Could not estimate stain vectors: ${message}`)
+        } finally {
+          state.estimating = false
+        }
       },
     })
 
-    ctx.ui.addToSlot('app.statusBar', {
-      id: 'zoom',
-      title: 'Zoom',
-      mount(el, { scope }) {
-        el.classList.add('wt-sample-zoom')
-        const show = () => {
-          const zoom = ctx.workspace.activeSession?.viewport.getZoom()
-          el.textContent = zoom === undefined ? '' : `${Math.round(zoom * 100)}%`
-        }
-        // A session scope ends when its pane closes; the slot's scope when the slot unmounts.
-        ctx.workspace.onSession((session, sessionScope) => {
-          sessionScope.register(session.viewport.onDidChange(show))
-        })
-        scope.register(ctx.workspace.onDidChangeActiveSession(show))
-        show()
+    ctx.commands.register({
+      id: 'select-view',
+      name: 'Select stain view',
+      scope: 'pane',
+      isEnabled: (session) => session !== undefined,
+      run: async (session) => {
+        if (!session) return
+        const state = states.get(session)
+        if (state) await chooseView(ctx, session, state)
       },
     })
   },
 })
 
-/** Image sizes are level-0 pixels: level 0 is always full resolution. */
-export function describe(session: SlideSessionApi, opened: number): string {
-  const { width, height } = session.info
-  const { name } = session.entry
-  const size = `${width.toLocaleString('en')} × ${height.toLocaleString('en')} px`
-  return `${name}: ${size}, opened ${opened} ${opened === 1 ? 'time' : 'times'}`
+async function chooseView(
+  ctx: PluginContext,
+  session: SlideSessionApi,
+  state: SessionState,
+): Promise<void> {
+  const mode = await ctx.ui.quickPick<ViewMode>(
+    [
+      { label: 'Original', description: 'Show the unmodified slide.', value: 'original' },
+      { label: 'Stain A', description: 'Show the first estimated stain channel.', value: 'stainA' },
+      { label: 'Stain B', description: 'Show the second estimated stain channel.', value: 'stainB' },
+    ],
+    { placeholder: 'Choose a slide view' },
+  )
+  if (!mode) return
+  if (mode !== 'original' && !state.vectors) {
+    ctx.ui.notify('Estimate stain vectors before selecting an unmixed stain channel.')
+    return
+  }
+  setView(session, state, mode)
+}
+
+async function estimateForSession(ctx: PluginContext, session: SlideSessionApi): Promise<StainVectors> {
+  const job = session.scope.createChild()
+  try {
+    const worker = ctx.workers.create(EstimatorWorker, { name: 'ihc-stain-estimator', scope: job })
+    const port = session.slide.createPixelPort({ scope: job })
+    const replyPromise = waitForEstimate(worker, port, session.scope.signal)
+    const reply = await replyPromise
+    if (reply.type !== 'result') throw new Error('The stain estimator returned an invalid response.')
+    return reply.vectors
+  } finally {
+    job.dispose()
+  }
+}
+
+function waitForEstimate(
+  worker: Worker,
+  port: MessagePort,
+  signal: AbortSignal,
+): Promise<EstimateWorkerReply> {
+  return new Promise((resolve, reject) => {
+    const cleanup = () => {
+      worker.removeEventListener('message', onMessage)
+      worker.removeEventListener('error', onError)
+      signal.removeEventListener('abort', onAbort)
+    }
+    const onMessage = (event: MessageEvent<EstimateWorkerReply>) => {
+      if (event.data.type === 'error') {
+        cleanup()
+        reject(new Error(event.data.message))
+      } else {
+        cleanup()
+        resolve(event.data)
+      }
+    }
+    const onError = (event: ErrorEvent) => {
+      cleanup()
+      reject(new Error(event.message || 'The stain estimation worker failed.'))
+    }
+    const onAbort = () => {
+      cleanup()
+      reject(new DOMException('Slide session closed', 'AbortError'))
+    }
+
+    if (signal.aborted) {
+      onAbort()
+      return
+    }
+
+    worker.addEventListener('message', onMessage)
+    worker.addEventListener('error', onError)
+    signal.addEventListener('abort', onAbort, { once: true })
+    try {
+      worker.postMessage({ port }, [port])
+    } catch (error) {
+      cleanup()
+      reject(error)
+    }
+  })
+}
+
+function setView(session: SlideSessionApi, state: SessionState, mode: ViewMode): void {
+  if (mode === 'original') {
+    state.filter?.dispose()
+    state.filter = undefined
+    state.mode = mode
+    return
+  }
+  if (!state.vectors) throw new Error('Stain vectors must be estimated before applying a channel.')
+
+  const params = { vectors: state.vectors, mode }
+  if (state.filter) {
+    state.filter.setParams(params)
+  } else {
+    const filter = session.registerTileFilter({
+      id: 'unmix-channel',
+      order: 0,
+      worker: tileFilterWorkerSource,
+      params,
+    })
+    state.filter = filter
+    session.scope.register(filter)
+  }
+  state.mode = mode
 }

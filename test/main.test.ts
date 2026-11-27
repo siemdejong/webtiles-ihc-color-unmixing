@@ -1,87 +1,96 @@
 // @vitest-environment happy-dom
 import { describe, expect, it } from 'vitest'
-import type { SlideKey } from '@webtiles-viewer/plugin-api'
-import { createMockPluginContext, fireBeforeDestroy, fireSessionOpen, fireViewportChange } from '@webtiles-viewer/plugin-api/testing'
+import { createMockPluginContext, fireSessionOpen } from '@webtiles-viewer/plugin-api/testing'
 import manifest from '../manifest.json'
 import plugin from '../src/main'
+import { estimateStainVectors, unmixPixels } from '../src/unmixing'
 
-// The /testing mock plays the host: it gives the plugin a `ctx`, opens panes, and records what the plugin did.
-describe('the sample plugin', () => {
-  it('counts openings per slide and describes the active slide', async () => {
-    const ctx = createMockPluginContext({ manifest: { id: manifest.id } })
-    await plugin.onload(ctx)
+function stainedPixels(): Uint8ClampedArray {
+  const rgba: number[] = []
+  const stains = [
+    { vector: [0.8, 0.65, 0.2], amount: [0.7, 0.9, 1.1, 1.4] },
+    { vector: [0.2, 0.55, 0.9], amount: [0.7, 0.9, 1.1, 1.4] },
+  ]
+  for (const stain of stains) {
+    for (const amount of stain.amount) {
+      for (let repeat = 0; repeat < 8; repeat++) {
+        rgba.push(
+          Math.round(255 * Math.exp(-stain.vector[0]! * amount)),
+          Math.round(255 * Math.exp(-stain.vector[1]! * amount)),
+          Math.round(255 * Math.exp(-stain.vector[2]! * amount)),
+          255,
+        )
+      }
+    }
+  }
+  return new Uint8ClampedArray(rgba)
+}
 
-    const first = await fireSessionOpen(ctx, { info: { slideKey: 'mock:a', width: 50000, height: 40000 }, entry: { name: 'a.svs' } })
-    fireBeforeDestroy(first)
-    const session = await fireSessionOpen(ctx, { info: { slideKey: 'mock:a', width: 50000, height: 40000 }, entry: { name: 'a.svs' } })
-    expect(await ctx.storage.slide('mock:a' as SlideKey).get('notes')).toEqual({ opened: 2 })
-
-    await ctx.commands.execute(`${manifest.id}:describe-slide`)
-    expect(ctx.mock.notifications.map((n) => n.message)).toEqual(['a.svs: 50,000 × 40,000 px, opened 2 times'])
-
-    fireBeforeDestroy(session)
-    ctx.dispose()
-    expect(ctx.mock.errors).toEqual([])
+describe('IHC color unmixing', () => {
+  it('finds two distinct, normalized stain vectors from low-density variation', () => {
+    const vectors = estimateStainVectors(stainedPixels())
+    expect(Math.hypot(...vectors.stainA)).toBeCloseTo(1)
+    expect(Math.hypot(...vectors.stainB)).toBeCloseTo(1)
+    expect(Math.hypot(
+      vectors.stainA[0] - vectors.stainB[0],
+      vectors.stainA[1] - vectors.stainB[1],
+      vectors.stainA[2] - vectors.stainB[2],
+    )).toBeGreaterThan(0.08)
   })
 
-  it('shows the active pane’s zoom in the status bar, and clears it when the pane closes', async () => {
-    const ctx = createMockPluginContext({ manifest: { id: manifest.id } })
-    await plugin.onload(ctx)
-    const statusBar = document.createElement('div')
-    ctx.mock.mountSlot('app.statusBar', statusBar)
-    expect(statusBar.textContent).toBe('')
-
-    const session = await fireSessionOpen(ctx)
-    fireViewportChange(session, { zoom: 0.25 })
-    expect(statusBar.textContent).toBe('25%')
-
-    fireBeforeDestroy(session)
-    expect(statusBar.textContent).toBe('')
-    ctx.dispose()
-    expect(ctx.mock.errors).toEqual([])
+  it('rejects samples without two distinguishable stains', () => {
+    const singleStain = new Uint8ClampedArray(16 * 4)
+    for (let offset = 0; offset < singleStain.length; offset += 4) {
+      singleStain.set([80, 100, 180, 255], offset)
+    }
+    expect(() => estimateStainVectors(singleStain)).toThrow(/two distinguishable stain colors/)
   })
 
-  it('declares a hotkey for its command', async () => {
-    const ctx = createMockPluginContext({ manifest: { id: manifest.id } })
-    await plugin.onload(ctx)
-    expect(ctx.mock.commands.map((c) => [c.definition.id, c.definition.hotkeys])).toEqual([['describe-slide', ['Mod+Alt+I']]])
-    ctx.dispose()
+  it('reconstructs one stain while preserving transparent pixels', () => {
+    const vectors = {
+      stainA: [0.75, 0.6, 0.25] as [number, number, number],
+      stainB: [0.2, 0.55, 0.8] as [number, number, number],
+    }
+    const hAmount = 0.8
+    const stainBAmount = 0.6
+    const mixed = vectors.stainA.map((component, index) =>
+      component * hAmount + vectors.stainB[index]! * stainBAmount,
+    )
+    const rgba = new Uint8ClampedArray([
+      ...mixed.map((density) => Math.round(255 * Math.exp(-density))),
+      255,
+      30, 60, 90, 0,
+    ])
+    const originalTransparentPixel = [...rgba.slice(4)]
+
+    unmixPixels(rgba, vectors, 'stainB')
+
+    expect([...rgba.slice(4)]).toEqual(originalTransparentPixel)
+    const expectedStainB = vectors.stainB.map((component) => Math.round(255 * Math.exp(-component * stainBAmount)))
+    for (const [index, expected] of expectedStainB.entries()) {
+      expect(Math.abs(rgba[index]! - expected)).toBeLessThan(2)
+    }
   })
 
-  // The lifecycle contract (ADR-0004 §6): a user can turn a plugin on while slides are open and off at any time,
-  // without a page reload. WebTiles' automated admission will check both in a real host (`expectLifecycleContract`,
-  // webtiles#266); these tests check the same against the mock.
-  it('works when turned on with a slide already open', async () => {
-    const ctx = createMockPluginContext({ manifest: { id: manifest.id } })
-    const session = await fireSessionOpen(ctx, { info: { slideKey: 'mock:a' } })
-    fireViewportChange(session, { zoom: 0.5 })
-
+  it('offers original and both stain views, and releases commands on unload', async () => {
+    const ctx = createMockPluginContext({
+      manifest: { id: manifest.id },
+      answers: { quickPick: (items) => items[0]?.value },
+    })
     await plugin.onload(ctx)
-    const statusBar = document.createElement('div')
-    ctx.mock.mountSlot('app.statusBar', statusBar)
-    expect(statusBar.textContent).toBe('50%')
-    fireViewportChange(session, { zoom: 2 })
-    expect(statusBar.textContent).toBe('200%')
-    expect(await ctx.storage.slide('mock:a' as SlideKey).get('notes')).toEqual({ opened: 1 })
+    await fireSessionOpen(ctx)
+
+    expect(ctx.mock.commands.map((command) => command.definition.name)).toEqual([
+      'Estimate stain vectors',
+      'Select stain view',
+    ])
+    await ctx.commands.execute(`${manifest.id}:select-view`)
+    expect(ctx.mock.dialogs.filter((dialog) => dialog.kind === 'quickPick').map(
+      (dialog) => dialog.items.map((item) => item.label),
+    )).toEqual([['Original', 'Stain A', 'Stain B']])
 
     ctx.dispose()
-    expect(ctx.mock.errors).toEqual([])
-  })
-
-  it('leaves nothing behind when turned off', async () => {
-    const ctx = createMockPluginContext({ manifest: { id: manifest.id } })
-    await plugin.onload(ctx)
-    const statusBar = document.createElement('div')
-    ctx.mock.mountSlot('app.statusBar', statusBar)
-    const session = await fireSessionOpen(ctx)
-    fireViewportChange(session, { zoom: 0.25 })
-
-    ctx.dispose()
-    expect(ctx.mock.commands.every((c) => c.disposed)).toBe(true)
-    expect(ctx.mock.slots.every((s) => s.disposed)).toBe(true)
-    // No listener survives: a viewport change after unload changes nothing.
-    fireViewportChange(session, { zoom: 1 })
-    expect(statusBar.textContent).not.toBe('100%')
+    expect(ctx.mock.commands.every((command) => command.disposed)).toBe(true)
     expect(ctx.mock.errors).toEqual([])
   })
 })
