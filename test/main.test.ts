@@ -8,6 +8,7 @@ import {
   foregroundLevelCandidates,
   foregroundMask,
   largestForegroundComponent,
+  maskOutsidePolygon,
   selectForegroundPatches,
   selectLevelForTargetMpp,
   unmixPixels,
@@ -70,7 +71,10 @@ class ResultWorker extends EventTarget implements Worker {
     super()
   }
 
-  postMessage(_message: unknown, _options?: StructuredSerializeOptions | Transferable[]): void {
+  readonly postedMessages: unknown[] = []
+
+  postMessage(message: unknown, _options?: StructuredSerializeOptions | Transferable[]): void {
+    this.postedMessages.push(message)
     if (this.progress !== undefined) {
       this.dispatchEvent(new MessageEvent('message', {
         data: { type: 'progress', progress: this.progress },
@@ -90,7 +94,7 @@ function resultWorker(
   vectors: StainVectors,
   resultGate?: Promise<void>,
   progress?: number,
-): Worker {
+): ResultWorker {
   return new ResultWorker(vectors, resultGate, progress)
 }
 
@@ -258,6 +262,24 @@ describe('IHC color unmixing', () => {
     expect(actual).toEqual(expected)
   })
 
+  it('masks polygon pixels outside the selected image-space region', () => {
+    const mask = new Uint8Array(4 * 4)
+    mask.fill(1)
+
+    maskOutsidePolygon(
+      mask,
+      4,
+      4,
+      [{ x: 1, y: 1 }, { x: 3, y: 1 }, { x: 3, y: 3 }, { x: 1, y: 3 }],
+      { x: 0, y: 0 },
+      1,
+    )
+
+    expect(mask.reduce((sum, value) => sum + value, 0)).toBe(4)
+    expect(mask[1 * 4 + 1]).toBe(1)
+    expect(mask[0]).toBe(0)
+  })
+
   it('selects patches only from cells with slide-wide foreground', () => {
     const width = 64
     const height = 64
@@ -404,10 +426,12 @@ describe('IHC color unmixing', () => {
     expect(toolbarButton(toolbar, 'stain-a').getAttribute('aria-label')).toBe('Add Stain A')
     expect(toolbarButton(toolbar, 'stain-c').hidden).toBe(false)
 
+    toolbarButton(toolbar, 'auto-estimate').click()
+    await new Promise((resolve) => setTimeout(resolve, 0))
+    expect(workerCreations).toBe(1)
     toolbarButton(toolbar, 'stain-a').click()
     await new Promise((resolve) => setTimeout(resolve, 0))
     expect(session.mock.tileFilters[0]?.params).toEqual({ vectors: threeVectors, selection: 1 })
-    expect(workerCreations).toBe(1)
 
     toolbarButton(toolbar, 'stain-c').click()
     await new Promise((resolve) => setTimeout(resolve, 0))
@@ -434,7 +458,7 @@ describe('IHC color unmixing', () => {
     expect(ctx.mock.errors).toEqual([])
   })
 
-  it('shows foreground progress while the estimator worker is running', async () => {
+  it('shows estimation progress while the estimator worker is running', async () => {
     const vectors = [
       [0.75, 0.6, 0.25],
       [0.2, 0.55, 0.8],
@@ -462,13 +486,13 @@ describe('IHC color unmixing', () => {
     if (!progress) throw new Error('Missing foreground progress indicator.')
     const progressBar = progress.querySelector<HTMLElement>('[role="progressbar"]')
     if (!progressBar) throw new Error('Missing foreground progress bar.')
-    expect(progressBar.getAttribute('aria-label')).toBe('Calculating foreground')
+    expect(progressBar.getAttribute('aria-label')).toBe('Estimating stain vectors')
     expect(progressBar.getAttribute('aria-valuenow')).toBe('0')
 
     expect(progress.hidden).toBe(true)
-    toolbarButton(toolbar, 'stain-a').click()
+    toolbarButton(toolbar, 'fov-estimate').click()
     expect(progress.hidden).toBe(false)
-    expect(progress.textContent).toContain('Calculating foreground')
+    expect(progress.textContent).toContain('Estimating stain vectors')
 
     await new Promise((resolve) => setTimeout(resolve, 0))
     expect(workerCreations).toBe(1)
@@ -508,7 +532,8 @@ describe('IHC color unmixing', () => {
     const mountedToolbar = ctx.mock.mountSlot('pane.toolbar', toolbar, session)
 
     expect(ctx.mock.commands.map((command) => command.definition.name)).toEqual([
-      'Estimate stain vectors',
+      'FOV estimate',
+      'Auto estimate',
       'Select stain view',
     ])
     expect(ctx.mock.slots.map((slot) => slot.definition.id)).toEqual(['stain-controls'])
@@ -519,17 +544,41 @@ describe('IHC color unmixing', () => {
       'stain-a',
       'stain-b',
       'stain-c',
+      'fov-estimate',
+      'auto-estimate',
     ])
     expect(toolbarButton(toolbar, 'stain-count').textContent).toBe('2 stains')
     expect(toolbarButton(toolbar, 'stain-c').hidden).toBe(true)
 
     toolbarButton(toolbar, 'stain-a').click()
     await new Promise((resolve) => setTimeout(resolve, 0))
+    expect(workerCreations).toBe(0)
+    expect(session.mock.tileFilters).toHaveLength(0)
+
+    toolbarButton(toolbar, 'fov-estimate').click()
+    await new Promise((resolve) => setTimeout(resolve, 0))
+    expect(workerCreations).toBe(1)
+    toolbarButton(toolbar, 'stain-a').click()
+    await new Promise((resolve) => setTimeout(resolve, 0))
     expect(session.mock.tileFilters).toHaveLength(1)
     expect(session.mock.tileFilters[0]?.params).toEqual({ vectors: storedVectors, selection: 1 })
     expect(ctx.mock.storage.slideData(session.info.slideKey)['stain-vectors'])
-      .toEqual({ schemaVersion: 2, models: { 2: storedVectors } })
-    expect(workerCreations).toBe(1)
+      .toMatchObject({
+        schemaVersion: 3,
+        regionKey: JSON.stringify({
+          kind: 'fov',
+          points: [
+            session.viewport.screenToImage({ x: 0, y: 0 }),
+            session.viewport.screenToImage({ x: session.viewport.getSize().width, y: 0 }),
+            session.viewport.screenToImage({
+              x: session.viewport.getSize().width,
+              y: session.viewport.getSize().height,
+            }),
+            session.viewport.screenToImage({ x: 0, y: session.viewport.getSize().height }),
+          ].map(({ x, y }) => [x, y]),
+        }),
+        models: { 2: storedVectors },
+      })
     expect(toolbarButton(toolbar, 'stain-a').getAttribute('aria-pressed')).toBe('true')
     toolbarButton(toolbar, 'stain-b').click()
     await new Promise((resolve) => setTimeout(resolve, 0))
@@ -552,6 +601,51 @@ describe('IHC color unmixing', () => {
     ctx.dispose()
     expect(ctx.mock.commands.every((command) => command.disposed)).toBe(true)
     expect(ctx.mock.slots.every((slot) => slot.disposed)).toBe(true)
+    expect(ctx.mock.errors).toEqual([])
+  })
+
+  it('uses explicit FOV and Auto estimate modes', async () => {
+    const vectors = [
+      [0.75, 0.6, 0.25],
+      [0.2, 0.55, 0.8],
+    ] as const
+    const workers: ResultWorker[] = []
+    const ctx = createMockPluginContext({
+      manifest: { id: manifest.id },
+      workers: {
+        create: () => {
+          const worker = resultWorker(vectors)
+          workers.push(worker)
+          return worker
+        },
+      },
+    })
+    await plugin.onload(ctx)
+    const session = await fireSessionOpen(ctx)
+    const toolbar = document.createElement('div')
+    const mountedToolbar = ctx.mock.mountSlot('pane.toolbar', toolbar, session)
+    toolbarButton(toolbar, 'fov-estimate').click()
+    await new Promise((resolve) => setTimeout(resolve, 0))
+    toolbarButton(toolbar, 'auto-estimate').click()
+    await new Promise((resolve) => setTimeout(resolve, 0))
+    expect(workers).toHaveLength(2)
+
+    const size = session.viewport.getSize()
+    const visiblePolygon = [
+      { x: 0, y: 0 },
+      { x: size.width, y: 0 },
+      { x: size.width, y: size.height },
+      { x: 0, y: size.height },
+    ].map((point) => session.viewport.screenToImage(point))
+    expect(workers[0]?.postedMessages[0]).toMatchObject({
+      region: { kind: 'fov', points: visiblePolygon },
+    })
+    expect(workers[1]?.postedMessages[0]).toMatchObject({
+      region: { kind: 'auto' },
+    })
+
+    mountedToolbar.dispose()
+    ctx.dispose()
     expect(ctx.mock.errors).toEqual([])
   })
 })

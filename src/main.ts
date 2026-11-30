@@ -1,4 +1,9 @@
-import { definePlugin, type PluginContext, type SlideSessionApi } from '@webtiles-viewer/plugin-api'
+import {
+  definePlugin,
+  type PluginContext,
+  type Point,
+  type SlideSessionApi,
+} from '@webtiles-viewer/plugin-api'
 import {
   unmixPixels,
   type StainCount,
@@ -8,11 +13,21 @@ import {
 import EstimatorWorker from './estimate.worker?worker&inline'
 
 type ViewMode = StainSelection | 'original'
-type StoredStainModels = Partial<Record<StainCount, StainVectors>>
+type EstimateMode = 'fov' | 'auto'
 type EstimateWorkerReply =
   | { type: 'progress'; progress: number }
   | { type: 'result'; vectors: StainVectors }
   | { type: 'error'; message: string }
+
+interface StoredEstimate {
+  schemaVersion: 3
+  regionKey: string
+  models: Partial<Record<StainCount, StainVectors>>
+}
+
+type EstimationRegion =
+  | { kind: 'fov'; points: readonly Point[] }
+  | { kind: 'auto' }
 
 interface EstimateTask {
   promise: Promise<StainVectors>
@@ -62,15 +77,27 @@ export default definePlugin({
     })
 
     ctx.commands.register({
-      id: 'estimate-stains',
-      name: 'Estimate stain vectors',
+      id: 'estimate-fov',
+      name: 'FOV estimate',
       scope: 'pane',
       isEnabled: (session) => session !== undefined,
       run: async (session) => {
         if (!session) return
         const state = states.get(session)
         if (!state) return
-        await estimateStains(ctx, session, state, estimates)
+        await estimateStains(ctx, session, state, estimates, 'fov')
+      },
+    })
+
+    ctx.commands.register({
+      id: 'estimate-auto',
+      name: 'Auto estimate',
+      scope: 'pane',
+      isEnabled: (session) => session !== undefined,
+      run: async (session) => {
+        if (!session) return
+        const state = states.get(session)
+        if (state) await estimateStains(ctx, session, state, estimates, 'auto')
       },
     })
 
@@ -98,6 +125,8 @@ export default definePlugin({
         toolbar.className = 'wt-ihc-color-unmixing-toolbar'
         const originalAllButton = createToolbarButton(el, 'all', 'wt-ihc-color-unmixing-action')
         const countButton = createToolbarButton(el, '2 stains', 'wt-ihc-color-unmixing-action')
+        const fovEstimateButton = createToolbarButton(el, 'FOV estimate', 'wt-ihc-color-unmixing-action')
+        const autoEstimateButton = createToolbarButton(el, 'Auto estimate', 'wt-ihc-color-unmixing-action')
         const stainButtons = [
           createToolbarButton(el, 'Stain A', 'wt-ihc-color-unmixing-stain'),
           createToolbarButton(el, 'Stain B', 'wt-ihc-color-unmixing-stain'),
@@ -105,6 +134,8 @@ export default definePlugin({
         ]
         originalAllButton.dataset.wtControl = 'original-all'
         countButton.dataset.wtControl = 'stain-count'
+        fovEstimateButton.dataset.wtControl = 'fov-estimate'
+        autoEstimateButton.dataset.wtControl = 'auto-estimate'
         for (const [index, button] of stainButtons.entries()) {
           button.dataset.wtControl = `stain-${'abc'[index]}`
         }
@@ -116,7 +147,7 @@ export default definePlugin({
         const progressBar = el.ownerDocument.createElement('span')
         progressBar.className = 'wt-ihc-color-unmixing-progress-bar'
         progressBar.setAttribute('role', 'progressbar')
-        progressBar.setAttribute('aria-label', 'Calculating foreground')
+        progressBar.setAttribute('aria-label', 'Estimating stain vectors')
         progressBar.setAttribute('aria-valuetext', 'In progress')
         progressBar.setAttribute('aria-valuemin', '0')
         progressBar.setAttribute('aria-valuemax', '100')
@@ -124,10 +155,17 @@ export default definePlugin({
         progressIndicator.className = 'wt-ihc-color-unmixing-progress-indicator'
         progressIndicator.setAttribute('aria-hidden', 'true')
         const progressLabel = el.ownerDocument.createElement('span')
-        progressLabel.textContent = 'Calculating foreground…'
+        progressLabel.textContent = 'Estimating stain vectors…'
         progressBar.append(progressIndicator)
         progress.append(progressBar, progressLabel)
-        toolbar.append(countButton, originalAllButton, ...stainButtons, progress)
+        toolbar.append(
+          countButton,
+          originalAllButton,
+          ...stainButtons,
+          fovEstimateButton,
+          autoEstimateButton,
+          progress,
+        )
         el.append(toolbar)
 
         const render = () => {
@@ -138,9 +176,13 @@ export default definePlugin({
           progressBar.setAttribute('aria-valuenow', String(progressPercent))
           progressBar.setAttribute('aria-valuetext', `${progressPercent}%`)
           progressIndicator.style.width = `${progressPercent}%`
-          progressLabel.textContent = `Calculating foreground… ${progressPercent}%`
+          progressLabel.textContent = `Estimating stain vectors… ${progressPercent}%`
           const selection = typeof current.mode === 'number' ? current.mode : 0
           const showingOriginal = current.mode === 'original'
+          fovEstimateButton.title = 'Estimate stain vectors from the current field of view without foreground segmentation'
+          fovEstimateButton.setAttribute('aria-label', 'Estimate stain vectors from current field of view')
+          autoEstimateButton.title = 'Automatically segment tissue across the slide, then estimate stain vectors'
+          autoEstimateButton.setAttribute('aria-label', 'Automatically estimate stain vectors using foreground segmentation')
           originalAllButton.textContent = 'Original'
           originalAllButton.title = 'Show original slide'
           originalAllButton.setAttribute('aria-label', 'Show original slide')
@@ -179,15 +221,20 @@ export default definePlugin({
           setView(session, state, 'original')
         })
         host.scope.registerDomEvent(countButton, 'click', () => {
-          void toggleStainCount(ctx, session, state, estimates)
+          toggleStainCount(ctx, session, state)
+        })
+        host.scope.registerDomEvent(fovEstimateButton, 'click', () => {
+          void estimateStains(ctx, session, state, estimates, 'fov')
+        })
+        host.scope.registerDomEvent(autoEstimateButton, 'click', () => {
+          void estimateStains(ctx, session, state, estimates, 'auto')
         })
         for (const [index, button] of stainButtons.entries()) {
           host.scope.registerDomEvent(button, 'click', () => {
-            void updateSelection(
+            updateSelection(
               ctx,
               session,
               state,
-              estimates,
               (1 << index) as StainSelection,
               state.stainCount === 3,
             )
@@ -203,16 +250,19 @@ async function estimateStains(
   session: SlideSessionApi,
   state: SessionState,
   estimates: Map<string, EstimateTask>,
+  mode: EstimateMode,
 ): Promise<void> {
   const operation = ++state.operation
   try {
     const stainCount = state.stainCount
+    const region = getEstimationRegion(session, mode)
     if (operation !== state.operation) return
-    const vectors = await getOrEstimateVectors(ctx, session, state, estimates, stainCount)
+    const vectors = await getOrEstimateVectors(ctx, session, state, estimates, stainCount, region)
     if (operation !== state.operation) return
     state.vectors = vectors
-    ctx.ui.notify('Stain vectors ready.')
-    await chooseView(ctx, session, state)
+    ctx.ui.notify(mode === 'fov'
+      ? 'Stain vectors estimated from the current field of view.'
+      : 'Stain vectors estimated using automatic foreground segmentation.')
   } catch (error) {
     if (session.scope.signal.aborted || operation !== state.operation) return
     const message = error instanceof Error ? error.message : String(error)
@@ -227,11 +277,11 @@ async function getOrEstimateVectors(
   state: SessionState,
   estimates: Map<string, EstimateTask>,
   stainCount: StainCount,
+  region: EstimationRegion,
 ): Promise<StainVectors> {
-  if (state.vectors?.length === stainCount) return state.vectors
-
+  const key = regionKey(region)
   const slideKey = session.info.slideKey
-  const estimateKey = `${slideKey}:${stainCount}`
+  const estimateKey = `${slideKey}:${key}:${stainCount}`
   let task = estimates.get(estimateKey)
   if (!task) {
     let resolveEstimate!: (vectors: StainVectors) => void
@@ -247,20 +297,19 @@ async function getOrEstimateVectors(
     estimates.set(estimateKey, task)
     const createdTask = task
     void (async () => {
-      const storage = ctx.storage.slide(slideKey)
-      const stored = parseStoredVectors(await storage.get<unknown>(STAIN_VECTORS_KEY))
-      if (stored[stainCount]) return stored[stainCount]!
-
-      ctx.ui.notify(session.info.mpp
-        ? 'Searching for tissue from coarse resolution through 5 µm/px…'
-        : 'Searching for tissue at the coarsest level (slide MPP unavailable)…')
-      const vectors = await estimateForSession(ctx, session, stainCount, (progress) => {
+      ctx.ui.notify(region.kind === 'fov'
+        ? 'Estimating stain vectors from the current field of view…'
+        : 'Automatically segmenting tissue and estimating stain vectors…')
+      const vectors = await estimateForSession(ctx, session, stainCount, region, (progress) => {
         createdTask.progress = progress
         for (const listener of createdTask.listeners) listener(progress)
       })
       try {
-        const models = { ...stored, [stainCount]: vectors }
-        await storage.set(STAIN_VECTORS_KEY, { schemaVersion: 2, models }, { tag: session.id })
+        const storage = ctx.storage.slide(slideKey)
+        const stored = parseStoredEstimate(await storage.get<unknown>(STAIN_VECTORS_KEY), key)
+        const models = { ...stored.models, [stainCount]: vectors }
+        const saved: StoredEstimate = { schemaVersion: 3, regionKey: key, models }
+        await storage.set(STAIN_VECTORS_KEY, saved, { tag: session.id })
       } catch (error) {
         ctx.log.error('Could not store IHC stain vectors', error)
         ctx.ui.notify('Stain vectors were estimated but could not be saved for this slide.')
@@ -298,24 +347,22 @@ async function getOrEstimateVectors(
   }
 }
 
-function parseStoredVectors(value: unknown): StoredStainModels {
-  if (typeof value !== 'object' || value === null || !('schemaVersion' in value)) return {}
-  if (value.schemaVersion === 1 && 'vectors' in value) {
-    const vectors = value.vectors
-    if (typeof vectors !== 'object' || vectors === null
-      || !('stainA' in vectors) || !('stainB' in vectors)) return {}
-    const stainA = parseStainVector(vectors.stainA)
-    const stainB = parseStainVector(vectors.stainB)
-    return stainA && stainB ? { 2: [stainA, stainB] } : {}
+function parseStoredEstimate(value: unknown, key: string): StoredEstimate {
+  if (typeof value !== 'object' || value === null || !('schemaVersion' in value)
+    || value.schemaVersion !== 3 || !('regionKey' in value) || value.regionKey !== key
+    || !('models' in value) || typeof value.models !== 'object' || value.models === null) {
+    return { schemaVersion: 3, regionKey: key, models: {} }
   }
-  if (value.schemaVersion !== 2 || !('models' in value)
-    || typeof value.models !== 'object' || value.models === null) return {}
   const models = value.models
   const twoStains = '2' in models ? parseStainVectors(models['2'], 2) : undefined
   const threeStains = '3' in models ? parseStainVectors(models['3'], 3) : undefined
   return {
-    ...(twoStains ? { 2: twoStains } : {}),
-    ...(threeStains ? { 3: threeStains } : {}),
+    schemaVersion: 3,
+    regionKey: key,
+    models: {
+      ...(twoStains ? { 2: twoStains } : {}),
+      ...(threeStains ? { 3: threeStains } : {}),
+    },
   }
 }
 
@@ -341,6 +388,29 @@ function createToolbarButton(document: HTMLElement, label: string, className: st
   button.className = className
   button.textContent = label
   return button
+}
+
+function getEstimationRegion(session: SlideSessionApi, mode: EstimateMode): EstimationRegion {
+  if (mode === 'auto') return { kind: 'auto' }
+  const { width, height } = session.viewport.getSize()
+  return {
+    kind: 'fov',
+    points: [
+      { x: 0, y: 0 },
+      { x: width, y: 0 },
+      { x: width, y: height },
+      { x: 0, y: height },
+    ].map((point) => session.viewport.screenToImage(point)),
+  }
+}
+
+function regionKey(region: EstimationRegion): string {
+  return JSON.stringify({
+    kind: region.kind,
+    ...(region.kind === 'fov'
+      ? { points: region.points.map(({ x, y }) => [x, y]) }
+      : {}),
+  })
 }
 
 async function chooseView(
@@ -377,15 +447,19 @@ function stainSelectionLabel(selection: number): string {
   return `Stain${selected.length === 1 ? '' : 's'} ${selected.join(' + ')}`
 }
 
-async function updateSelection(
+function updateSelection(
   ctx: PluginContext,
   session: SlideSessionApi,
   state: SessionState,
-  estimates: Map<string, EstimateTask>,
   selection: StainSelection,
   toggle: boolean,
-): Promise<void> {
-  const operation = ++state.operation
+): void {
+  if (!state.vectors || state.vectors.length !== state.stainCount) {
+    ctx.ui.notify(`Run FOV estimate or Auto estimate for ${state.stainCount} stains first.`)
+    return
+  }
+
+  state.operation++
   const current = typeof state.mode === 'number' ? state.mode : 0
   const next = toggle && state.stainCount === 3 ? current ^ selection : selection
   if (next === 0) {
@@ -393,56 +467,33 @@ async function updateSelection(
     return
   }
 
-  try {
-    const vectors = await getOrEstimateVectors(ctx, session, state, estimates, state.stainCount)
-    if (operation !== state.operation) return
-    state.vectors = vectors
-    if (next >= 1 << vectors.length) {
-      throw new Error('The selected stains were not estimated.')
-    }
-    setView(session, state, next as StainSelection)
-  } catch (error) {
-    if (session.scope.signal.aborted || operation !== state.operation) return
-    const message = error instanceof Error ? error.message : String(error)
-    ctx.log.error('Could not estimate IHC stain vectors', error)
-    ctx.ui.notify(`Could not estimate stain vectors: ${message}`)
+  if (next >= 1 << state.vectors.length) {
+    ctx.ui.notify('The selected stains were not estimated.')
+    return
   }
+  setView(session, state, next as StainSelection)
 }
 
-async function toggleStainCount(
+function toggleStainCount(
   ctx: PluginContext,
   session: SlideSessionApi,
   state: SessionState,
-  estimates: Map<string, EstimateTask>,
-): Promise<void> {
-  const stainCount: StainCount = state.stainCount === 2 ? 3 : 2
-  const operation = ++state.operation
-  try {
-    const vectors = await getOrEstimateVectors(ctx, session, state, estimates, stainCount)
-    if (operation !== state.operation) return
-    state.stainCount = stainCount
-    state.vectors = vectors
-    const selection = typeof state.mode === 'number' ? state.mode : 0
-    let compatibleSelection = selection
-    if (stainCount === 2) {
-      if (selection & 1) compatibleSelection = 1
-      else if (selection & 2) compatibleSelection = 2
-      else compatibleSelection = 0
-    }
-    if (compatibleSelection === 0) setView(session, state, 'original')
-    else setView(session, state, compatibleSelection as StainSelection)
-  } catch (error) {
-    if (session.scope.signal.aborted || operation !== state.operation) return
-    const message = error instanceof Error ? error.message : String(error)
-    ctx.log.error('Could not estimate IHC stain vectors', error)
-    ctx.ui.notify(`Could not estimate stain vectors: ${message}`)
-  }
+): void {
+  state.operation++
+  state.stainCount = state.stainCount === 2 ? 3 : 2
+  state.vectors = undefined
+  state.filter?.dispose()
+  state.filter = undefined
+  state.mode = 'original'
+  state.render?.()
+  ctx.ui.notify(`Run FOV estimate or Auto estimate for ${state.stainCount} stains.`)
 }
 
 async function estimateForSession(
   ctx: PluginContext,
   session: SlideSessionApi,
   stainCount: StainCount,
+  region: EstimationRegion,
   onProgress: (progress: number) => void,
 ): Promise<StainVectors> {
   const job = session.scope.createChild()
@@ -452,7 +503,14 @@ async function estimateForSession(
       scope: job,
       maxConcurrency: PIXEL_READ_CONCURRENCY,
     })
-    const replyPromise = waitForEstimate(worker, port, session.scope.signal, stainCount, onProgress)
+    const replyPromise = waitForEstimate(
+      worker,
+      port,
+      session.scope.signal,
+      stainCount,
+      region,
+      onProgress,
+    )
     const reply = await replyPromise
     if (reply.type !== 'result') throw new Error('The stain estimator returned an invalid response.')
     return reply.vectors
@@ -466,6 +524,7 @@ function waitForEstimate(
   port: MessagePort,
   signal: AbortSignal,
   stainCount: StainCount,
+  region: EstimationRegion,
   onProgress: (progress: number) => void,
 ): Promise<EstimateWorkerReply> {
   return new Promise((resolve, reject) => {
@@ -505,7 +564,7 @@ function waitForEstimate(
     worker.addEventListener('error', onError)
     signal.addEventListener('abort', onAbort, { once: true })
     try {
-      worker.postMessage({ port, stainCount, readConcurrency: PIXEL_READ_CONCURRENCY }, [port])
+      worker.postMessage({ port, stainCount, region }, [port])
     } catch (error) {
       cleanup()
       reject(error)

@@ -4,23 +4,17 @@ import {
   foregroundLevelCandidates,
   foregroundMask,
   largestForegroundComponent,
-  selectForegroundPatches,
+  maskOutsidePolygon,
+  type ImagePoint,
   type StainCount,
-  type ForegroundPatch,
 } from './unmixing'
 
 interface EstimateRequest {
   port: MessagePort
   stainCount: StainCount
-  readConcurrency: number
-}
-
-interface ForegroundSelection {
-  levelIndex: number
-  patchWidth: number
-  patchHeight: number
-  foreground: Uint8Array
-  patches: ForegroundPatch[]
+  region:
+    | { kind: 'fov'; points: readonly ImagePoint[] }
+    | { kind: 'auto' }
 }
 
 interface WorkerScope {
@@ -28,11 +22,19 @@ interface WorkerScope {
   postMessage(message: unknown): void
 }
 
+interface RegionBounds {
+  x: number
+  y: number
+  width: number
+  height: number
+}
+
 declare const self: WorkerScope
 
 const PATCH_GRID = 4
 const PATCH_SIZE = 128
-const MAX_SAMPLE_PIXELS = PATCH_GRID * PATCH_GRID * PATCH_SIZE * PATCH_SIZE
+const MAX_SAMPLE_PATCHES = PATCH_GRID * PATCH_GRID
+const MAX_SAMPLE_PIXELS = MAX_SAMPLE_PATCHES * PATCH_SIZE * PATCH_SIZE
 
 self.onmessage = async ({ data }) => {
   let pixels: PixelClient | undefined
@@ -45,84 +47,51 @@ self.onmessage = async ({ data }) => {
   }
 
   try {
+    if (data.region.kind === 'fov') validateRegion(data.region.points)
     pixels = await connectPixelPort(data.port)
-    const levelCandidates = foregroundLevelCandidates(pixels.info.levels, pixels.info.mpp)
-    const detectionEnd = 0.85
-    const firstAttemptEnd = levelCandidates.length === 1 ? detectionEnd : 0.65
-    let selection: ForegroundSelection | undefined
-
+    const candidates = regionLevelCandidates(pixels)
+    let vectors: ReturnType<typeof estimateStainVectors> | undefined
+    let lastSampleError: unknown
+    let remainingPatches = MAX_SAMPLE_PATCHES
     reportProgress(0)
-    for (const [attemptIndex, levelIndex] of levelCandidates.entries()) {
-      const progressStart = attemptIndex === 0
-        ? 0
-        : firstAttemptEnd + ((detectionEnd - firstAttemptEnd) * (attemptIndex - 1))
-          / (levelCandidates.length - 1)
-      const progressEnd = attemptIndex === 0
-        ? firstAttemptEnd
-        : firstAttemptEnd + ((detectionEnd - firstAttemptEnd) * attemptIndex)
-          / (levelCandidates.length - 1)
-      const candidate = await findForegroundAtLevel(
+
+    for (const [attemptIndex, levelIndex] of candidates.entries()) {
+      if (remainingPatches === 0) break
+      const patchBudget = Math.ceil(remainingPatches / (candidates.length - attemptIndex))
+      const sample = await readRegionSample(
         pixels,
         levelIndex,
-        data.readConcurrency,
-        progressStart,
-        progressEnd - progressStart,
-        reportProgress,
+        data.region,
+        patchBudget,
+        (progress) => reportProgress(
+          ((attemptIndex + progress) / candidates.length) * 0.8,
+        ),
       )
-      if (candidate.patches.length > 0) {
-        selection = candidate
-        break
-      }
-    }
-    if (!selection) {
-      throw new Error(pixels.info.mpp
-        ? 'No tissue foreground was found from the coarsest level through 5 µm/px.'
-        : 'No tissue foreground was found at the coarsest level.')
-    }
-    reportProgress(detectionEnd)
-
-    const levelIndex = selection.levelIndex
-    const level = pixels.info.levels[levelIndex]!
-    const { patchWidth, patchHeight, foreground: slideForeground, patches: foregroundPatches } = selection
-
-    const sample = new Uint8Array(MAX_SAMPLE_PIXELS * 4)
-    const foreground = new Uint8Array(MAX_SAMPLE_PIXELS)
-    let offset = 0
-
-    for (const [patchIndex, patch] of foregroundPatches.entries()) {
-      const x = Math.max(0, Math.min(
-        pixels.info.width - Math.ceil(patchWidth * level.downsample),
-        Math.round(patch.x * level.downsample),
-      ))
-      const y = Math.max(0, Math.min(
-        pixels.info.height - Math.ceil(patchHeight * level.downsample),
-        Math.round(patch.y * level.downsample),
-      ))
-      const image = await pixels.readRegion({
-        x,
-        y,
-        level: levelIndex,
-        width: patchWidth,
-        height: patchHeight,
-      })
-      sample.set(image.data, offset)
-      for (let patchY = 0; patchY < patchHeight; patchY++) {
-        const slideStart = (patch.y + patchY) * level.width + patch.x
-        foreground.set(
-          slideForeground.subarray(slideStart, slideStart + patchWidth),
-          offset / 4 + patchY * patchWidth,
+      remainingPatches -= sample.patchesRead
+      if (sample.foregroundCount === 0) continue
+      try {
+        vectors = estimateStainVectors(
+          sample.rgba.subarray(0, sample.rgbaLength),
+          sample.foreground.subarray(0, sample.foregroundLength),
+          data.stainCount,
+          (progress) => reportProgress(
+            ((attemptIndex + 0.8 + progress * 0.2) / candidates.length) * 0.8,
+          ),
         )
+        break
+      } catch (error) {
+        if (!isInsufficientSampleError(error)) throw error
+        lastSampleError = error
       }
-      offset += image.data.length
-      reportProgress(0.9 + (patchIndex + 1) / foregroundPatches.length * 0.07)
     }
 
-    const vectors = estimateStainVectors(
-      sample.subarray(0, offset),
-      foreground.subarray(0, offset / 4),
-      data.stainCount,
-      (progress) => reportProgress(0.97 + progress * 0.03),
-    )
+    if (!vectors) {
+      if (lastSampleError) throw lastSampleError
+      throw new Error(data.region.kind === 'auto'
+        ? 'No tissue foreground was found on the slide.'
+        : 'No usable pixels were found in the current field of view.')
+    }
+    reportProgress(0.99)
     self.postMessage({ type: 'result', vectors })
   } catch (error) {
     self.postMessage({
@@ -134,124 +103,164 @@ self.onmessage = async ({ data }) => {
   }
 }
 
-async function findForegroundAtLevel(
+function regionLevelCandidates(pixels: PixelClient): number[] {
+  const candidates = foregroundLevelCandidates(pixels.info.levels, pixels.info.mpp)
+  const nextFiner = candidates.at(-1)! - 1
+  if (nextFiner >= 0 && !candidates.includes(nextFiner)) candidates.push(nextFiner)
+  if (!candidates.includes(0)) candidates.push(0)
+  return candidates
+}
+
+function isInsufficientSampleError(error: unknown): boolean {
+  if (!(error instanceof Error)) return false
+  return error.message.startsWith('Not enough stained pixels were found')
+    || error.message.startsWith('The sample does not contain')
+    || error.message === 'A stain vector could not be estimated.'
+}
+
+async function readRegionSample(
   pixels: PixelClient,
   levelIndex: number,
-  readConcurrency: number,
-  progressStart: number,
-  progressSpan: number,
-  reportProgress: (progress: number) => void,
-): Promise<ForegroundSelection> {
+  region: EstimateRequest['region'],
+  patchBudget: number,
+  onProgress: (progress: number) => void,
+): Promise<{
+  rgba: Uint8Array
+  rgbaLength: number
+  foreground: Uint8Array
+  foregroundLength: number
+  foregroundCount: number
+  patchesRead: number
+}> {
   const level = pixels.info.levels[levelIndex]
   if (!level) throw new Error('This slide has no readable pyramid levels.')
-  const side = Math.max(
+  const bounds = regionBoundsAtLevel(pixels, region, levelIndex)
+  const maxPatchSide = Math.max(
     1,
     Math.floor(Math.sqrt(Math.min(pixels.limits.maxRegionPixels, PATCH_SIZE * PATCH_SIZE))),
   )
-  const patchWidth = Math.min(level.width, side)
-  const patchHeight = Math.min(level.height, side)
-  const image = await readWholeLevel(
-    pixels,
-    levelIndex,
-    level.width,
-    level.height,
-    readConcurrency,
-    (progress) => reportProgress(progressStart + progressSpan * progress * 0.15),
-  )
-  const mask = foregroundMask(
-    image,
-    level.width,
-    level.height,
-    (progress) => reportProgress(progressStart + progressSpan * (0.15 + progress * 0.66)),
-  )
-  const foreground = largestForegroundComponent(
-    mask,
-    level.width,
-    level.height,
-    (progress) => reportProgress(progressStart + progressSpan * (0.81 + progress * 0.12)),
-  )
-  const patches = selectForegroundPatches(
+  const patchWidth = Math.min(bounds.width, maxPatchSide)
+  const patchHeight = Math.min(bounds.height, maxPatchSide)
+  const patches = selectRegionPatches(bounds, patchWidth, patchHeight, patchBudget)
+  const rgba = new Uint8Array(MAX_SAMPLE_PIXELS * 4)
+  const foreground = new Uint8Array(MAX_SAMPLE_PIXELS)
+  let rgbaLength = 0
+  let foregroundLength = 0
+  let foregroundCount = 0
+
+  for (const [index, patch] of patches.entries()) {
+    const x = Math.max(0, Math.min(
+      pixels.info.width - Math.ceil(patchWidth * level.downsample),
+      Math.round(patch.x * level.downsample),
+    ))
+    const y = Math.max(0, Math.min(
+      pixels.info.height - Math.ceil(patchHeight * level.downsample),
+      Math.round(patch.y * level.downsample),
+    ))
+    const image = await pixels.readRegion({
+      x,
+      y,
+      level: levelIndex,
+      width: patchWidth,
+      height: patchHeight,
+    })
+    const mask = region.kind === 'auto'
+      ? foregroundMask(image.data, patchWidth, patchHeight)
+      : new Uint8Array(patchWidth * patchHeight).fill(1)
+    if (region.kind === 'fov') {
+      maskOutsidePolygon(
+        mask,
+        patchWidth,
+        patchHeight,
+        region.points,
+        { x: x / level.downsample, y: y / level.downsample },
+        level.downsample,
+      )
+    }
+    const component = region.kind === 'auto'
+      ? largestForegroundComponent(mask, patchWidth, patchHeight)
+      : mask
+    const count = component.reduce((sum, pixel) => sum + pixel, 0)
+    if (count > 0) {
+      rgba.set(image.data, rgbaLength)
+      foreground.set(component, foregroundLength)
+      rgbaLength += image.data.length
+      foregroundLength += component.length
+      foregroundCount += count
+    }
+    onProgress((index + 1) / patches.length)
+  }
+
+  return {
+    rgba,
+    rgbaLength,
     foreground,
-    level.width,
-    level.height,
-    patchWidth,
-    patchHeight,
-    PATCH_GRID,
-    (progress) => reportProgress(progressStart + progressSpan * (0.93 + progress * 0.07)),
-  )
-  return { levelIndex, patchWidth, patchHeight, foreground, patches }
+    foregroundLength,
+    foregroundCount,
+    patchesRead: patches.length,
+  }
 }
 
-async function readWholeLevel(
+function regionBoundsAtLevel(
   pixels: PixelClient,
+  region: EstimateRequest['region'],
   levelIndex: number,
-  width: number,
-  height: number,
-  readConcurrency: number,
-  onProgress?: (progress: number) => void,
-): Promise<Uint8Array> {
-  if (!Number.isInteger(readConcurrency) || readConcurrency < 1) {
-    throw new RangeError('Pixel read concurrency must be a positive integer.')
+): RegionBounds {
+  const level = pixels.info.levels[levelIndex]
+  if (!level) throw new Error('This slide has no readable pyramid levels.')
+  if (region.kind === 'auto') {
+    return { x: 0, y: 0, width: level.width, height: level.height }
   }
-  const image = new Uint8Array(width * height * 4)
-  const maxChunkWidth = Math.max(1, Math.floor(Math.sqrt(pixels.limits.maxRegionPixels)))
-  const chunkWidth = Math.min(width, maxChunkWidth)
-  const chunkHeight = Math.min(
-    height,
-    Math.max(1, Math.floor(pixels.limits.maxRegionPixels / chunkWidth)),
-  )
-  const level = pixels.info.levels[levelIndex]!
-  const chunksAcross = Math.ceil(width / chunkWidth)
-  const chunksDown = Math.ceil(height / chunkHeight)
-  const totalChunks = chunksAcross * chunksDown
-  let completedChunks = 0
+  const polygon = region.points
+  const minX = Math.max(0, Math.min(...polygon.map(({ x }) => x)))
+  const minY = Math.max(0, Math.min(...polygon.map(({ y }) => y)))
+  const maxX = Math.min(pixels.info.width, Math.max(...polygon.map(({ x }) => x)))
+  const maxY = Math.min(pixels.info.height, Math.max(...polygon.map(({ y }) => y)))
+  const x = Math.max(0, Math.floor(minX / level.downsample))
+  const y = Math.max(0, Math.floor(minY / level.downsample))
+  const right = Math.min(level.width, Math.ceil(maxX / level.downsample))
+  const bottom = Math.min(level.height, Math.ceil(maxY / level.downsample))
+  if (right <= x || bottom <= y) {
+    throw new Error('The selected region does not overlap the slide.')
+  }
+  return { x, y, width: right - x, height: bottom - y }
+}
 
-  const readChunk = async (
-    x: number,
-    y: number,
-    regionWidth: number,
-    regionHeight: number,
-  ): Promise<void> => {
-    const originX = Math.max(0, Math.min(
-      pixels.info.width - Math.ceil(regionWidth * level.downsample),
-      Math.round(x * level.downsample),
-    ))
-    const originY = Math.max(0, Math.min(
-      pixels.info.height - Math.ceil(regionHeight * level.downsample),
-      Math.round(y * level.downsample),
-    ))
-    const region = await pixels.readRegion({
-      x: originX,
-      y: originY,
-      level: levelIndex,
-      width: regionWidth,
-      height: regionHeight,
-    })
-    for (let row = 0; row < regionHeight; row++) {
-      const sourceStart = row * regionWidth * 4
-      const targetStart = ((y + row) * width + x) * 4
-      image.set(region.data.subarray(sourceStart, sourceStart + regionWidth * 4), targetStart)
+function selectRegionPatches(
+  bounds: RegionBounds,
+  patchWidth: number,
+  patchHeight: number,
+  limit: number,
+): RegionBounds[] {
+  const patches: RegionBounds[] = []
+  const seen = new Set<string>()
+  for (let gridY = 0; gridY < PATCH_GRID; gridY++) {
+    const centerY = bounds.y + bounds.height * (gridY + 0.5) / PATCH_GRID
+    const y = Math.max(
+      bounds.y,
+      Math.min(bounds.y + bounds.height - patchHeight, Math.round(centerY - patchHeight / 2)),
+    )
+    for (let gridX = 0; gridX < PATCH_GRID; gridX++) {
+      const centerX = bounds.x + bounds.width * (gridX + 0.5) / PATCH_GRID
+      const x = Math.max(
+        bounds.x,
+        Math.min(bounds.x + bounds.width - patchWidth, Math.round(centerX - patchWidth / 2)),
+      )
+      const key = `${x},${y}`
+      if (seen.has(key)) continue
+      seen.add(key)
+      patches.push({ x, y, width: patchWidth, height: patchHeight })
     }
   }
+  if (patches.length <= limit) return patches
+  if (limit === 1) return [patches[Math.floor((patches.length - 1) / 2)]!]
+  return Array.from({ length: limit }, (_, index) =>
+    patches[Math.round((index * (patches.length - 1)) / (limit - 1))]!)
+}
 
-  let pendingReads: Promise<void>[] = []
-  const flushReads = async (): Promise<void> => {
-    if (pendingReads.length === 0) return
-    const batch = pendingReads
-    await Promise.all(batch)
-    completedChunks += batch.length
-    pendingReads = []
-    onProgress?.(completedChunks / totalChunks)
+function validateRegion(polygon: readonly ImagePoint[]): void {
+  if (!Array.isArray(polygon) || polygon.length < 3
+    || polygon.some(({ x, y }) => !Number.isFinite(x) || !Number.isFinite(y))) {
+    throw new RangeError('The selected region must be a valid polygon.')
   }
-
-  for (let y = 0; y < height; y += chunkHeight) {
-    const regionHeight = Math.min(chunkHeight, height - y)
-    for (let x = 0; x < width; x += chunkWidth) {
-      const regionWidth = Math.min(chunkWidth, width - x)
-      pendingReads.push(readChunk(x, y, regionWidth, regionHeight))
-      if (pendingReads.length === readConcurrency) await flushReads()
-    }
-  }
-  await flushReads()
-  return image
 }

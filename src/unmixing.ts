@@ -5,6 +5,10 @@ export type StainVectors =
   | readonly [StainVector, StainVector]
   | readonly [StainVector, StainVector, StainVector]
 export type StainSelection = 1 | 2 | 3 | 4 | 5 | 6 | 7
+export interface ImagePoint {
+  readonly x: number
+  readonly y: number
+}
 
 const CANNY_LOW_THRESHOLD = 10
 const CANNY_HIGH_THRESHOLD = 50
@@ -14,6 +18,54 @@ const MAX_FOREGROUND_AREA = 1_600
 export interface ForegroundPatch {
   x: number
   y: number
+}
+
+/** Exclude foreground pixels outside a polygon in level-0 image coordinates. */
+export function maskOutsidePolygon(
+  mask: Uint8Array,
+  width: number,
+  height: number,
+  polygon: readonly ImagePoint[],
+  origin: ImagePoint,
+  downsample: number,
+): void {
+  if (!Number.isInteger(width) || !Number.isInteger(height) || width < 1 || height < 1
+    || mask.length !== width * height || polygon.length < 3
+    || ![origin.x, origin.y, downsample, ...polygon.flatMap(({ x, y }) => [x, y])]
+      .every(Number.isFinite)
+    || downsample <= 0) {
+    throw new RangeError('Polygon mask dimensions and coordinates must be valid.')
+  }
+
+  for (let y = 0; y < height; y++) {
+    for (let x = 0; x < width; x++) {
+      if (!pointInPolygon(
+        { x: (origin.x + x + 0.5) * downsample, y: (origin.y + y + 0.5) * downsample },
+        polygon,
+      )) {
+        mask[y * width + x] = 0
+      }
+    }
+  }
+}
+
+function pointInPolygon(point: ImagePoint, polygon: readonly ImagePoint[]): boolean {
+  let inside = false
+  for (let index = 0, previous = polygon.length - 1; index < polygon.length; previous = index++) {
+    const first = polygon[index]!
+    const second = polygon[previous]!
+    const cross = (point.x - first.x) * (second.y - first.y)
+      - (point.y - first.y) * (second.x - first.x)
+    const onSegment = Math.abs(cross) < 1e-8
+      && point.x >= Math.min(first.x, second.x) && point.x <= Math.max(first.x, second.x)
+      && point.y >= Math.min(first.y, second.y) && point.y <= Math.max(first.y, second.y)
+    if (onSegment) return true
+    if ((first.y > point.y) !== (second.y > point.y)
+      && point.x < ((second.x - first.x) * (point.y - first.y)) / (second.y - first.y) + first.x) {
+      inside = !inside
+    }
+  }
+  return inside
 }
 
 /** Select the native pyramid level whose physical pixel size is closest to the target. */

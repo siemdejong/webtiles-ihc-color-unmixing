@@ -7,17 +7,20 @@ It follows the HSD-space clustering approach described by Geijs et al. [1].
 
 1. Load the plugin in WebTiles developer mode (see [AGENTS.md](AGENTS.md)).
 2. Open a slide with two or three distinguishable stains.
-3. Use the **2 / 3** toolbar toggle to switch the stain model; it estimates and saves vectors for that count. Toggle
-   the circular **A**, **B** and, in three-stain mode, **C** controls to choose what to display. In two-stain mode,
-   A and B are mutually exclusive; the original slide shows both stains together. In three-stain mode, selecting all
-   three stains shows the original slide; the **Original** button always restores the unmodified slide.
-4. **Estimate stain vectors** lets you choose the stain count and then opens a view chooser. **Select stain view**
-   provides the same combinations as a list.
+3. Use **FOV estimate** to estimate from the current field of view without foreground segmentation, or **Auto
+   estimate** to automatically segment tissue across the slide before estimating. The **2 / 3** toggle selects how
+   many stain vectors to estimate; changing it resets the current unmixing view. Estimate again after changing the
+   stain count. The circular **A**, **B** and, in three-stain mode, **C** controls only select among already estimated
+   vectors; they do not start an estimate. In two-stain mode, A and B are mutually exclusive; the **Original** button
+   restores the unmodified slide. In three-stain mode, selecting all three stains shows the original slide.
+   **Select stain view** provides the available stain combinations as a list.
 
 The method assumes the selected number of stains is present and distinguishable in the sampled regions. A, B and C
 are neutral labels assigned consistently from their HSD chromaticities; they do not identify a particular stain
 chemistry. If the sample does not contain enough distinguishable colors, the plugin reports that and leaves the
-current view unchanged.
+current view unchanged. FOV estimation samples patches from the visible image polygon and skips tissue foreground
+segmentation. Auto estimation samples distributed patches across the slide and applies tissue foreground
+segmentation.
 
 ## Principles
 
@@ -27,18 +30,18 @@ tissue-pixel OD values to HSD chromaticities and clusters them to estimate two o
 Geijs et al. [1]. For each tile, it estimates each stain's contribution along those directions, retains the selected
 stains, and converts their combined OD back to RGB.
 
-For estimation, edge detection and morphological cleanup identify tissue foreground, following the approach described
-by Skrede et al. [2]. This mask selects pixels for estimating stain vectors; unmixing still processes all viewer tiles.
+For Auto estimation, edge detection and morphological cleanup identify tissue foreground, following the approach
+described by Skrede et al. [2]. Distributed patches are sampled across the slide; unmixing still processes all viewer
+tiles.
 
 ## Performance and privacy
 
-Foreground extraction reads the entire coarsest pyramid level in bounded regions, respecting the slide backend's
-per-read limit. If no foreground is found and slide pixel-size metadata is available, segmentation is retried at
-progressively finer levels through the available level nearest 5 µm/px, inclusive. Patch-based stain estimation then
-reads at most sixteen 128 × 128 foreground patches (at most
-262,144 pixels total). Two- or three-vector HSD estimation and tile unmixing run in workers.
-The plugin does not decode or retain the full-resolution slide. No pixels leave the browser. Estimated stain vectors
-are saved in per-slide plugin storage; slide pixel data itself is not stored.
+Estimation reads at most sixteen 128 × 128 patches from the current view or across the slide, respecting the slide
+backend's per-read limit. FOV mode skips foreground segmentation; Auto mode segments tissue and retries at finer
+pyramid levels when a sample is insufficient. Two- or three-vector HSD estimation and tile unmixing run in workers.
+The plugin does not decode or retain the full-resolution slide. No pixels leave the browser. Estimated vectors are
+saved per slide with the estimation mode and, for FOV estimates, the view signature; slide pixel data itself is not
+stored.
 
 ## References
 
