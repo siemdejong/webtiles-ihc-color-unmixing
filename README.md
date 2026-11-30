@@ -5,7 +5,7 @@ It follows the HSD-space clustering approach described by Geijs et al. [1].
 
 ## Use
 
-1. Load the plugin in WebTiles developer mode (see [AGENTS.md](AGENTS.md)).
+1. Download `webtiles-ihc-color-unmixing.zip` from the [latest GitHub Release](https://github.com/siemdejong/webtiles-ihc-color-unmixing/releases/latest), extract it, and load the extracted folder in WebTiles developer mode (see [AGENTS.md](AGENTS.md)).
 2. Open a slide with two or three distinguishable stains.
 3. Use **FOV estimate** to estimate from the current field of view without foreground segmentation, or **Auto
    estimate** to automatically segment tissue across the slide before estimating. The **2 / 3** toggle selects how
